@@ -55,6 +55,17 @@ describe("packed paths", () => {
     expect(second![1]).toBeNaN()
   })
 
+  test("packs a non-array point as NaN instead of throwing", () => {
+    const packed = packPaths([
+      [[[14, 50], null as unknown as [number, number], [15, 51]]],
+    ])
+    const [[first, missing, last]] = unpackActivityPaths(packed, 0)
+    expect(first).toEqual([14, 50])
+    expect(missing![0]).toBeNaN()
+    expect(missing![1]).toBeNaN()
+    expect(last).toEqual([15, 51])
+  })
+
   test("lists exactly its own buffers as transferables", () => {
     const packed = packPaths(activities)
     expect(packedPathsTransferables(packed)).toEqual([

@@ -170,22 +170,25 @@ these properties when touching imports, workers, or map rendering:
   one-shot `filesToken`; `clientAction` claims them with `takePendingFiles()`.
   Do not append files to the submitted `FormData`: WebKit's
   `Request.formData()` re-materializes every multipart file in memory. A token
-  can be claimed once, and unknown or reused tokens yield no files. The service
-  worker share target still reads its own multipart request.
+  can be claimed once, and unknown or reused tokens yield no files. Unclaimed
+  stagings (an aborted submission) are dropped after `PENDING_FILES_TTL_MS` on
+  the next stage call. The service worker share target still reads its own
+  multipart request.
 - **Packed worker geometry.** Geometry crosses to the fog worker and the
   unique-distance worker as `PackedPaths` (`app/lib/packedPaths.ts`): path and
   point offsets as `Uint32Array` plus interleaved coordinates as `Float64Array`,
   transferred rather than structured-cloned. Path boundaries, including empty
   paths, are preserved so disconnected paths are never joined. Non-numeric
-  coordinates pack as `NaN`, not `0`, so they stay invalid instead of landing at
-  null island.
+  coordinates and non-array points pack as `NaN`, not `0`, so they stay invalid
+  instead of landing at null island, and one bad point never aborts packing.
 - **Fog wire format.** `mapStore`'s coordinator transport encodes each
   `FogRequest` with `encodeFogRequest()` (`app/lib/fog/wire.ts`), which packs
   `pathsForActivity()` — exactly the geometry the engine reads. The worker
   accepts only `decodeFogRequest()` output; an unpacked plain request is
   rejected as an invalid envelope. Decoded activities expose `paths` as a lazy
-  getter, so only the activity the engine is currently reading is unpacked. Do
-  not eagerly unpack or cache the whole batch in the worker.
+  getter backed by a single-slot cache: repeated reads of one activity share an
+  unpack, and reading the next activity releases it. Do not eagerly unpack or
+  memoise every activity in the worker.
 - **Shallow snapshots.** Committed activity geometry is immutable. The fog
   coordinator projects only the worker fields (`id`, `name`, `coordinates`,
   `paths`) and the unique-distance projection copies only `stats`; both share
@@ -193,7 +196,12 @@ these properties when touching imports, workers, or map rendering:
   Mutating committed geometry in place is therefore a bug.
 - **Display simplification.** `activitiesFeatureCollection()` renders each path
   through a Douglas–Peucker pass at `ACTIVITY_DISPLAY_SIMPLIFY_TOLERANCE`
-  (about 0.5 m), cached per path array in a `WeakMap`. It is render-only and
+  (about 0.5 m). Library commits deep-clone every activity, so results are
+  cached by activity id and `contentHash` (with a per-array `WeakMap` for
+  unhashed activities), and `mapStore` prunes the cache with
+  `retainDisplayLines()` when membership or geometry changes; an import then
+  simplifies only the new activities. Malformed points never throw. It is
+  render-only and
   separate from `ACTIVITY_SIMPLIFY_TOLERANCE` and the emitted-fog tolerance.
   Map layers built from this source (lines and their hit layer) see the
   simplified lines; stats, photo matching, persistence, and the fog engine

@@ -9,11 +9,16 @@ import { computeUniqueDistancesInWorker } from "./uniqueDistanceWorkerClient"
 /** Records what the client posts and replies the way the real worker would. */
 class FakeWorker {
   static posted: { message: UniqueDistanceRequest; transfer: unknown[] }[] = []
+  static failNextPost = false
   onmessage: ((event: MessageEvent<UniqueDistanceResponse>) => void) | null =
     null
   onerror: ((event: ErrorEvent) => void) | null = null
 
   postMessage(message: UniqueDistanceRequest, transfer: unknown[] = []) {
+    if (FakeWorker.failNextPost) {
+      FakeWorker.failNextPost = false
+      throw new Error("DataCloneError")
+    }
     FakeWorker.posted.push({ message, transfer })
     const distances = message.ids.map(
       (id, index) => [id, index + 0.5] as [string, number]
@@ -84,6 +89,22 @@ describe("computeUniqueDistancesInWorker", () => {
     expect(transfer[2]).toBe(message.packed.coords.buffer)
     // Packing copies: the activities keep their own geometry.
     expect(split.paths).toHaveLength(2)
+  })
+
+  test("rejects when posting fails and keeps serving later requests", async () => {
+    const line = activity("line", {
+      coordinates: [
+        [14, 50],
+        [14.1, 50.1],
+      ],
+    })
+    FakeWorker.failNextPost = true
+    await expect(computeUniqueDistancesInWorker([line])).rejects.toThrow(
+      "DataCloneError"
+    )
+    expect([...(await computeUniqueDistancesInWorker([line]))]).toEqual([
+      ["line", 0.5],
+    ])
   })
 
   test("skips the worker for an empty library", async () => {

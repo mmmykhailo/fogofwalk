@@ -1,4 +1,5 @@
 import { pathsForActivity } from "~shared/activityContract"
+import type { ActivityPaths } from "~shared/activities"
 import type { FogWorkerActivity } from "~/types/activities"
 import {
   isPackedPaths,
@@ -73,13 +74,27 @@ export function decodeFogRequest(value: unknown): FogRequest | null {
     return null
   }
 
+  // The engine reads an activity's `paths` more than once (validation, then
+  // use), so the latest unpack is kept. One slot only: memoising every
+  // activity would rebuild the whole library as nested arrays by the end of a
+  // rebuild, which is exactly what packing avoids.
+  let cachedIndex = -1
+  let cachedPaths: ActivityPaths = []
+  const pathsAt = (index: number): ActivityPaths => {
+    if (index !== cachedIndex) {
+      cachedPaths = unpackActivityPaths(packed, index)
+      cachedIndex = index
+    }
+    return cachedPaths
+  }
+
   return {
     ...(envelope as Omit<FogRequest, "activities">),
     activities: activities.map(({ id, name }, index) => {
       const activity = { id, name, coordinates: [] } as FogWorkerActivity
       Object.defineProperty(activity, "paths", {
         enumerable: true,
-        get: () => unpackActivityPaths(packed, index),
+        get: () => pathsAt(index),
       })
       return activity
     }),

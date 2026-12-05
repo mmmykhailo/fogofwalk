@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test"
 import {
   activitiesFeatureCollection,
   lapFeatureCollection,
+  retainDisplayLines,
   savedPointsFeatureCollection,
   simplifyDisplayLine,
 } from "~/lib/map/geojson"
@@ -120,6 +121,64 @@ describe("map GeoJSON builders", () => {
         [south[0]!, south.at(-1)!],
       ],
     })
+  })
+
+  test("reuses display lines across library clones until content changes", () => {
+    const dense = Array.from(
+      { length: 50 },
+      (_, i) => [14 + i * 0.00001, 50] as [number, number]
+    )
+    const activity = {
+      id: "cached",
+      name: "cached.gpx",
+      contentHash: "hash-1",
+      coordinates: dense,
+    }
+    const lineOf = (
+      collection: ReturnType<typeof activitiesFeatureCollection>
+    ) => (collection.features[0]!.geometry as GeoJSON.LineString).coordinates
+
+    const first = lineOf(activitiesFeatureCollection([activity]))
+    // A library commit deep-clones every activity: same id and hash, new arrays.
+    expect(
+      lineOf(activitiesFeatureCollection([structuredClone(activity)]))
+    ).toBe(first)
+
+    // Changed content is simplified again.
+    const moved = {
+      ...activity,
+      contentHash: "hash-2",
+      coordinates: dense.map(
+        ([lng, lat]) => [lng, lat + 1] as [number, number]
+      ),
+    }
+    const movedLine = lineOf(activitiesFeatureCollection([moved]))
+    expect(movedLine).not.toBe(first)
+    expect(movedLine[0]).toEqual([14, 51])
+
+    // Pruned once the activity leaves the library.
+    retainDisplayLines([])
+    expect(
+      lineOf(activitiesFeatureCollection([structuredClone(moved)]))
+    ).not.toBe(movedLine)
+  })
+
+  test("tolerates malformed points instead of throwing", () => {
+    const line = [[0, 0], null, [0.000005, 0], [0.001, 0]] as unknown as [
+      number,
+      number,
+    ][]
+    // A malformed interior point is dropped like any redundant point.
+    expect(simplifyDisplayLine(line)).toEqual([
+      [0, 0],
+      [0.001, 0],
+    ])
+    // A malformed endpoint leaves no baseline, so the span is kept as is.
+    const badEnd = [[0, 0], [0.000001, 0], null] as unknown as [
+      number,
+      number,
+    ][]
+    expect(simplifyDisplayLine(badEnd)).toEqual(badEnd)
   })
 
   test("keeps deviations larger than the display tolerance", () => {

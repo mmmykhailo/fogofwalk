@@ -17,6 +17,28 @@ import { ACTIVITY_DISPLAY_SIMPLIFY_TOLERANCE } from "~/constants/fog"
 const displayLineCache = new WeakMap<ActivityCoords, ActivityCoords>()
 
 /**
+ * Display lines by activity id, valid while the content hash and point counts
+ * match. Library commits deep-clone every activity, so the per-array WeakMap
+ * alone would re-simplify the whole library on each import. `contentHash` is
+ * derived from the canonical geometry, so an unchanged hash means unchanged
+ * paths. Pruned by `retainDisplayLines`.
+ */
+const displayPathsById = new Map<
+  string,
+  { contentHash: string; pointCounts: string; paths: ActivityPaths }
+>()
+
+function coordinateAt(
+  line: ActivityCoords,
+  index: number,
+  axis: 0 | 1
+): number {
+  const point = line[index] as unknown
+  const value = Array.isArray(point) ? point[axis] : undefined
+  return typeof value === "number" ? value : NaN
+}
+
+/**
  * Douglas–Peucker over the line's indices with sub-metre tolerance.
  *
  * Recorded tracks are often sampled every second (Apple Health exports are),
@@ -39,17 +61,23 @@ export function simplifyDisplayLine(
   while (stack.length > 0) {
     const last = stack.pop()!
     const first = stack.pop()!
-    const [ax, ay] = coordinates[first]
-    const [bx, by] = coordinates[last]
-    const dx = bx - ax
-    const dy = by - ay
+    const ax = coordinateAt(coordinates, first, 0)
+    const ay = coordinateAt(coordinates, first, 1)
+    const dx = coordinateAt(coordinates, last, 0) - ax
+    const dy = coordinateAt(coordinates, last, 1) - ay
     const lengthSq = dx * dx + dy * dy
+    if (!Number.isFinite(lengthSq)) {
+      // A malformed endpoint gives no baseline: keep the span as recorded
+      // rather than collapse it.
+      keep.fill(1, first, last + 1)
+      continue
+    }
     let maxSq = sqTolerance
     let index = -1
     for (let i = first + 1; i < last; i++) {
-      const [px, py] = coordinates[i]
-      let ex = px - ax
-      let ey = py - ay
+      // A malformed interior point measures NaN and is dropped.
+      let ex = coordinateAt(coordinates, i, 0) - ax
+      let ey = coordinateAt(coordinates, i, 1) - ay
       if (lengthSq > 0) {
         const t = Math.max(0, Math.min(1, (ex * dx + ey * dy) / lengthSq))
         ex -= t * dx
@@ -82,8 +110,50 @@ function displayLine(coordinates: ActivityCoords): ActivityCoords {
   return line
 }
 
+type DisplayActivity = Pick<
+  ParsedActivity,
+  "id" | "name" | "coordinates" | "paths" | "contentHash"
+>
+
+function displayPaths(activity: DisplayActivity): ActivityPaths {
+  const paths = pathsForActivity(activity)
+  const { contentHash } = activity
+  if (!contentHash) return paths.map(displayLine)
+  const pointCounts = paths.map((path) => path.length).join(",")
+  const cached = displayPathsById.get(activity.id)
+  if (
+    cached &&
+    cached.contentHash === contentHash &&
+    cached.pointCounts === pointCounts
+  ) {
+    return cached.paths
+  }
+  const display = paths.map(displayLine)
+  displayPathsById.set(activity.id, {
+    contentHash,
+    pointCounts,
+    paths: display,
+  })
+  return display
+}
+
+/**
+ * Drop cached display lines for activities that are gone or changed. Call
+ * with the complete library whenever its membership or geometry changes.
+ */
+export function retainDisplayLines(
+  activities: readonly Pick<ParsedActivity, "id" | "contentHash">[]
+): void {
+  const live = new Map(
+    activities.map((activity) => [activity.id, activity.contentHash])
+  )
+  for (const [id, cached] of displayPathsById) {
+    if (live.get(id) !== cached.contentHash) displayPathsById.delete(id)
+  }
+}
+
 export function activitiesFeatureCollection(
-  activities: Pick<ParsedActivity, "id" | "name" | "coordinates" | "paths">[]
+  activities: DisplayActivity[]
 ): GeoJSON.FeatureCollection<
   GeoJSON.LineString | GeoJSON.MultiLineString,
   { name: string; id: string }
@@ -96,7 +166,7 @@ export function activitiesFeatureCollection(
   > = []
   for (const activity of activities) {
     // Each path is simplified on its own, so disconnected paths stay apart.
-    const paths = pathsForActivity(activity).map(displayLine)
+    const paths = displayPaths(activity)
     const properties = { name: activity.name, id: activity.id }
     features.push(
       paths.length === 1

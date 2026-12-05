@@ -91,12 +91,17 @@ describe("fog wire format", () => {
     ])
   })
 
-  test("unpacks each activity only when its paths are read", () => {
+  test("unpacks once per activity but keeps only the latest one", () => {
     const decoded = decodeFogRequest(encodeFogRequest(request()).message)!
-    const activity = decoded.activities[0]!
-    // A fresh array per read: nothing keeps the whole library unpacked.
-    expect(activity.paths).not.toBe(activity.paths)
-    expect(activity.paths).toEqual(activity.paths)
+    const [first, second] = decoded.activities
+    // Repeated reads of the same activity share one unpack.
+    const firstPaths = first!.paths
+    expect(first!.paths).toBe(firstPaths)
+    // Reading another activity releases it, so the whole library is never
+    // held unpacked; a later read of the first rebuilds equal geometry.
+    expect(second!.paths).toBe(second!.paths)
+    expect(first!.paths).not.toBe(firstPaths)
+    expect(first!.paths).toEqual(firstPaths)
   })
 
   test("round-trips an append and an empty cancel", () => {

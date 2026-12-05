@@ -39,9 +39,11 @@ export function packPaths(activities: readonly ActivityPaths[]): PackedPaths {
     activityPathOffsets[a] = path
     for (const line of activities[a]!) {
       pathPointOffsets[path++] = point
-      for (const [lng, lat] of line) {
+      for (const value of line) {
         // A typed array would coerce `null` to 0, turning a malformed point
-        // into a valid one at null island. NaN stays invalid downstream.
+        // into a valid one at null island. NaN stays invalid downstream, where
+        // the engine drops it, so one bad point never aborts the whole batch.
+        const [lng, lat] = Array.isArray(value) ? value : []
         coords[point * 2] = typeof lng === "number" ? lng : NaN
         coords[point * 2 + 1] = typeof lat === "number" ? lat : NaN
         point++
