@@ -60,6 +60,15 @@ test("[F-039] stamps the current fog identity through a real worker", async ({
       const worker = new Worker("/app/workers/fogWorker.ts", {
         type: "module",
       })
+      // The app posts requests packed (app/lib/fog/wire.ts); so must the test.
+      const wireModuleUrl = "/app/lib/fog/wire.ts"
+      const { encodeFogRequest } = await import(
+        /* @vite-ignore */ wireModuleUrl
+      )
+      const post = (request: unknown) => {
+        const { message, transfer } = encodeFogRequest(request)
+        worker.postMessage(message, transfer)
+      }
       const processRequest = {
         protocolVersion,
         requestId: "rebuild-1",
@@ -110,8 +119,8 @@ test("[F-039] stamps the current fog identity through a real worker", async ({
           worker.terminate()
           reject(new Error(event.message || "fog worker failed"))
         }
-        worker.postMessage(reset)
-        worker.postMessage(processRequest)
+        post(reset)
+        post(processRequest)
       })
     },
     { reset: resetRequest, protocolVersion: PROTOCOL_VERSION }
@@ -153,6 +162,15 @@ test("[F-040] keeps a rejected rebuild partial and blocks append-after-partial",
       const worker = new Worker("/app/workers/fogWorker.ts", {
         type: "module",
       })
+      // The app posts requests packed (app/lib/fog/wire.ts); so must the test.
+      const wireModuleUrl = "/app/lib/fog/wire.ts"
+      const { encodeFogRequest } = await import(
+        /* @vite-ignore */ wireModuleUrl
+      )
+      const post = (request: unknown) => {
+        const { message, transfer } = encodeFogRequest(request)
+        worker.postMessage(message, transfer)
+      }
       const rebuildRequest = {
         protocolVersion,
         requestId: "rebuild-partial",
@@ -214,7 +232,7 @@ test("[F-040] keeps a rejected rebuild partial and blocks append-after-partial",
             message.requestId === rebuildRequest.requestId
           ) {
             partial = message.snapshot
-            worker.postMessage(appendRequest)
+            post(appendRequest)
           }
           if (
             message?.type === "DONE" &&
@@ -230,8 +248,8 @@ test("[F-040] keeps a rejected rebuild partial and blocks append-after-partial",
           worker.terminate()
           reject(new Error(event.message || "fog worker failed"))
         }
-        worker.postMessage(reset)
-        worker.postMessage(rebuildRequest)
+        post(reset)
+        post(rebuildRequest)
       })
     },
     { reset: resetRequest, protocolVersion: PROTOCOL_VERSION }

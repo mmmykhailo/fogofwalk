@@ -158,6 +158,53 @@ fog geometry or fog visibility. During a style reload, the interaction helpers
 query only hit layers that are currently installed, so a temporary missing
 layer remains an empty-map click rather than an invalid MapLibre query.
 
+## Memory on large libraries
+
+iOS WebKit kills the page (the PWA reports "a problem repeatedly occurred")
+when a burst of allocations crosses its memory limit. A few hundred 1 Hz Apple
+Health routes are millions of points, so every full-library copy matters. Keep
+these properties when touching imports, workers, or map rendering:
+
+- **No multipart import.** `handleAddFiles` and the sample loader stage the
+  selected `File` objects in `app/lib/pendingFiles.ts` and submit only a
+  one-shot `filesToken`; `clientAction` claims them with `takePendingFiles()`.
+  Do not append files to the submitted `FormData`: WebKit's
+  `Request.formData()` re-materializes every multipart file in memory. A token
+  can be claimed once, and unknown or reused tokens yield no files. The service
+  worker share target still reads its own multipart request.
+- **Packed worker geometry.** Geometry crosses to the fog worker and the
+  unique-distance worker as `PackedPaths` (`app/lib/packedPaths.ts`): path and
+  point offsets as `Uint32Array` plus interleaved coordinates as `Float64Array`,
+  transferred rather than structured-cloned. Path boundaries, including empty
+  paths, are preserved so disconnected paths are never joined. Non-numeric
+  coordinates pack as `NaN`, not `0`, so they stay invalid instead of landing at
+  null island.
+- **Fog wire format.** `mapStore`'s coordinator transport encodes each
+  `FogRequest` with `encodeFogRequest()` (`app/lib/fog/wire.ts`), which packs
+  `pathsForActivity()` — exactly the geometry the engine reads. The worker
+  accepts only `decodeFogRequest()` output; an unpacked plain request is
+  rejected as an invalid envelope. Decoded activities expose `paths` as a lazy
+  getter, so only the activity the engine is currently reading is unpacked. Do
+  not eagerly unpack or cache the whole batch in the worker.
+- **Shallow snapshots.** Committed activity geometry is immutable. The fog
+  coordinator projects only the worker fields (`id`, `name`, `coordinates`,
+  `paths`) and the unique-distance projection copies only `stats`; both share
+  geometry arrays with the library instead of `structuredClone`-ing them.
+  Mutating committed geometry in place is therefore a bug.
+- **Display simplification.** `activitiesFeatureCollection()` renders each path
+  through a Douglas–Peucker pass at `ACTIVITY_DISPLAY_SIMPLIFY_TOLERANCE`
+  (about 0.5 m), cached per path array in a `WeakMap`. It is render-only and
+  separate from `ACTIVITY_SIMPLIFY_TOLERANCE` and the emitted-fog tolerance.
+  Map layers built from this source (lines and their hit layer) see the
+  simplified lines; stats, photo matching, persistence, and the fog engine
+  still use full geometry.
+- `saveUniqueDistances` intentionally stays one atomic transaction: chunking it
+  would break its coverage-revision check.
+
+Unit coverage lives in `packedPaths.test.ts`, `fog/wire.test.ts`,
+`pendingFiles.test.ts`, `map/geojson.test.ts`, the coordinator and projection
+tests, and the real-worker tests in `app/workers/*.test.ts`.
+
 ## Files, photos, and laps
 
 GPX parsing uses `@tmcw/togeojson`. FIT coordinates from `fit-file-parser` are already degrees; filter pre-lock near-zero points rather than converting semicircles. Add a file format with a parser module and one registry entry in `lib/parsers/index.ts`.

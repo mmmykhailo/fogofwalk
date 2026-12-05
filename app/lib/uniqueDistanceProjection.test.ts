@@ -179,4 +179,34 @@ describe("UniqueDistanceProjection", () => {
     await waitFor(() => projection.getStatus().state === "failed")
     await projection.waitForIdle()
   })
+
+  test("shares geometry with the library but isolates records and stats", async () => {
+    const original = activity("one")
+    let computed: ParsedActivity[] = []
+    const saved: ParsedActivity[][] = []
+    const projection = createUniqueDistanceProjection({
+      compute: async (activities) => {
+        computed = activities
+        return new Map([["one", 0.25]])
+      },
+      save: async (activities, { coverageRevision }) => {
+        saved.push(activities)
+        return { status: "saved", coverageRevision: coverageRevision! }
+      },
+    })
+
+    projection.schedule(snapshot(1, [original]))
+    // An in-place edit after scheduling must not reach the queued snapshot.
+    original.stats.distanceKm = 99
+    original.name = "renamed"
+    await projection.waitForIdle()
+
+    expect(computed[0]).not.toBe(original)
+    expect(computed[0]!.name).toBe("one")
+    expect(computed[0]!.stats.distanceKm).toBe(1)
+    // Geometry is immutable once committed, so it is shared, not copied.
+    expect(computed[0]!.coordinates).toBe(original.coordinates)
+    expect(saved[0]![0]!.stats.uniqueDistanceKm).toBe(0.25)
+    expect(original.stats.uniqueDistanceKm).toBe(1)
+  })
 })

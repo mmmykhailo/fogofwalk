@@ -93,22 +93,22 @@ interface CompletedRequest {
 
 const MAX_RECOVERY_REBUILDS = 1
 
+/**
+ * Project activities to the fields the worker needs.
+ *
+ * Geometry arrays are shared rather than deep-copied. They are immutable once
+ * committed, and this snapshot is held for the whole run (plus the completed
+ * base and each request): copying millions of points several times over is
+ * enough to get the page killed on iOS.
+ */
 function cloneActivities(
   activities: readonly FogWorkerActivity[]
 ): FogWorkerActivity[] {
-  return activities.map((activity) => ({
-    ...activity,
-    coordinates: activity.coordinates.map(([longitude, latitude]) => [
-      longitude,
-      latitude,
-    ]),
-    ...(activity.paths
-      ? {
-          paths: activity.paths.map((path) =>
-            path.map(([longitude, latitude]) => [longitude, latitude])
-          ),
-        }
-      : {}),
+  return activities.map(({ id, name, coordinates, paths }) => ({
+    id,
+    name,
+    coordinates,
+    ...(paths ? { paths } : {}),
   }))
 }
 

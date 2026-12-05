@@ -10,6 +10,7 @@ import { sortActivities } from "~/lib/statsAggregator"
 import { emptyBoundedFog } from "~/lib/fog/engine/aggregate"
 import type { FogRenderData } from "~/lib/fog/protocol"
 import { createFogCoordinator } from "~/lib/fog/coordinator"
+import { encodeFogRequest } from "~/lib/fog/wire"
 import { pathsForActivity } from "~shared/activityContract"
 import { createActivityLibrary } from "~/lib/activities/library"
 import type {
@@ -568,7 +569,8 @@ export const fogCoordinator = createFogCoordinator(
   {
     send: (request) => {
       if (!mapStore.worker) throw new Error("Fog worker is unavailable")
-      mapStore.worker.postMessage(request)
+      const { message, transfer } = encodeFogRequest(request)
+      mapStore.worker.postMessage(message, transfer)
     },
   },
   {

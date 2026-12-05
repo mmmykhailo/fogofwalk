@@ -2,12 +2,12 @@
 
 import {
   FOG_PROTOCOL_VERSION,
-  isFogRequest,
   type FogReply,
   type FogRequest,
   type FogSnapshot,
 } from "~/lib/fog/protocol"
 import { createFogEngine } from "~/lib/fog/engine"
+import { decodeFogRequest } from "~/lib/fog/wire"
 
 // The worker is deliberately a thin transport adapter. All mutable geometry
 // state and cancellation checkpoints live in the fog engine factory, which is testable
@@ -118,14 +118,14 @@ function invalidRequestEnvelope(value: unknown): FogRequest {
 }
 
 self.onmessage = (event: MessageEvent<unknown>) => {
-  if (!isFogRequest(event.data)) {
+  const request = decodeFogRequest(event.data)
+  if (!request) {
     console.warn("[fog-worker] ignored malformed request")
-    const request = invalidRequestEnvelope(event.data)
-    postFatal(request, new Error("Fog request is invalid."))
-    postDone(request, null)
+    const invalid = invalidRequestEnvelope(event.data)
+    postFatal(invalid, new Error("Fog request is invalid."))
+    postDone(invalid, null)
     return
   }
-  const request = event.data
 
   if (request.kind === "cancel") {
     if (currentGeneration >= 0 && currentGeneration !== request.generation) {
