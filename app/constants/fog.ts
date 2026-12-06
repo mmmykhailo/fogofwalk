@@ -18,6 +18,10 @@ export const SIMPLIFY_TOLERANCE = 0.0001
 // Can be much larger than SIMPLIFY_TOLERANCE: the 100 m buffer hides any
 // corner-cutting up to ~50 m, so this does not affect the visual fog boundary.
 export const ACTIVITY_SIMPLIFY_TOLERANCE = 0.0005
+// Tolerance for the activity lines handed to MapLibre (render only — never
+// fog, stats, hashing, laps, or persistence). ~0.5 m: invisible at any zoom,
+// yet it drops most points from densely sampled (1 Hz) tracks.
+export const ACTIVITY_DISPLAY_SIMPLIFY_TOLERANCE = 0.000005
 // Number of arc segments used to approximate curves in the 100 m buffer.
 // Default (64) produces ~39,000° spacing (~10 m arcs at 100 m radius) — far more
 // precision than needed. 16 steps gives ~39 m arcs, indistinguishable at zoom ≤ 16,

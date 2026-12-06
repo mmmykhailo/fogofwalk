@@ -20,7 +20,28 @@ import {
   type FogRequest,
   type FogSnapshot,
 } from "~/lib/fog/protocol"
+import { decodeFogRequest } from "~/lib/fog/wire"
 import type { ParsedActivity } from "~/types/activities"
+
+/**
+ * Requests reach the worker packed (see `~/lib/fog/wire`). Decode them back to
+ * plain activities so assertions read like the request the coordinator built.
+ */
+function decodeWireMessage(message: unknown): unknown {
+  if (!message || typeof message !== "object" || !("packed" in message)) {
+    return message
+  }
+  const request = decodeFogRequest(message)
+  if (!request) throw new Error("posted an invalid fog request")
+  return {
+    ...request,
+    activities: request.activities.map(({ id, name, paths = [] }) =>
+      paths.length === 1
+        ? { id, name, coordinates: paths[0] }
+        : { id, name, coordinates: paths.flat(), paths }
+    ),
+  }
+}
 
 const originalWorker = mapStore.worker
 const originalRunId = mapStore.runId
@@ -210,7 +231,7 @@ describe("fog worker run state", () => {
     const messages: unknown[] = []
     mapStore.worker = {
       postMessage(message: unknown) {
-        messages.push(message)
+        messages.push(decodeWireMessage(message))
       },
     } as unknown as Worker
     mapStore.runId = 7
@@ -284,7 +305,7 @@ describe("fog worker run state", () => {
     const second = activity("second")
     mapStore.worker = {
       postMessage(message: unknown) {
-        messages.push(message)
+        messages.push(decodeWireMessage(message))
       },
     } as unknown as Worker
     mapStore.activities = [first, second]
@@ -382,7 +403,7 @@ describe("fog worker run state", () => {
     const messages: unknown[] = []
     mapStore.worker = {
       postMessage(message: unknown) {
-        messages.push(message)
+        messages.push(decodeWireMessage(message))
       },
     } as unknown as Worker
     expect(rebuildFogProjection()).toBe(true)
@@ -401,7 +422,7 @@ describe("fog worker run state", () => {
     const second = activity("second")
     mapStore.worker = {
       postMessage(message: unknown) {
-        messages.push(message)
+        messages.push(decodeWireMessage(message))
       },
     } as unknown as Worker
     mapStore.activities = [first, second]
@@ -435,7 +456,7 @@ describe("fog worker run state", () => {
     const second = activity("second")
     mapStore.worker = {
       postMessage(message: unknown) {
-        messages.push(message)
+        messages.push(decodeWireMessage(message))
       },
     } as unknown as Worker
     mapStore.activities = [first]
@@ -508,7 +529,7 @@ describe("fog worker run state", () => {
     )
     mapStore.worker = {
       postMessage(message: unknown) {
-        messages.push(message)
+        messages.push(decodeWireMessage(message))
       },
     } as unknown as Worker
     mapStore.activities = [base]
@@ -614,7 +635,7 @@ describe("fog worker run state", () => {
     const messages: unknown[] = []
     mapStore.worker = {
       postMessage(message: unknown) {
-        messages.push(message)
+        messages.push(decodeWireMessage(message))
       },
     } as unknown as Worker
     mapStore.activities = [activity("partial")]
@@ -658,7 +679,7 @@ describe("fog worker run state", () => {
     const messages: unknown[] = []
     mapStore.worker = {
       postMessage(message: unknown) {
-        messages.push(message)
+        messages.push(decodeWireMessage(message))
       },
     } as unknown as Worker
     mapStore.activities = [activity("failed"), activity("pending")]
@@ -708,7 +729,7 @@ describe("fog worker run state", () => {
     const messages: unknown[] = []
     mapStore.worker = {
       postMessage(message: unknown) {
-        messages.push(message)
+        messages.push(decodeWireMessage(message))
       },
     } as unknown as Worker
     mapStore.activities = [activity("cancelled"), activity("pending")]
@@ -763,7 +784,7 @@ describe("fog worker run state", () => {
     const second = activity("second")
     mapStore.worker = {
       postMessage(message: unknown) {
-        messages.push(message)
+        messages.push(decodeWireMessage(message))
       },
     } as unknown as Worker
     mapStore.activities = [first, second]

@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test"
 import { haversineKm } from "./stats"
+import { packPaths } from "./packedPaths"
 import {
+  computePackedUniqueDistances,
   computePerActivityUniqueDistances,
   type UniqueDistanceActivity,
 } from "./uniqueDistance"
@@ -115,5 +117,64 @@ describe("computePerActivityUniqueDistances", () => {
     ])
     const expected = haversineKm(0, 0, 0.001, 0) + haversineKm(1, 1, 1.001, 1)
     expect(result.get("disconnected")).toBeCloseTo(expected, 12)
+  })
+})
+
+describe("computePackedUniqueDistances", () => {
+  test("reads each activity and path from its own offset range", () => {
+    // Different lengths, an empty activity, a one-point path and a split
+    // activity: an off-by-one would join the end of one range to the start of
+    // the next and add a bogus segment.
+    const activities: UniqueDistanceActivity[] = [
+      {
+        id: "split",
+        paths: [
+          [
+            [14.4, 50.08],
+            [14.41, 50.09],
+          ],
+          [[20, 20]],
+          [
+            [14.43, 50.1],
+            [14.44, 50.11],
+          ],
+        ],
+      },
+      { id: "empty", paths: [] },
+      {
+        id: "far-away",
+        coordinates: [
+          [-122.42, 37.77],
+          [-122.421, 37.771],
+          [-122.43, 37.78],
+        ],
+      },
+      {
+        id: "revisit",
+        paths: [
+          [
+            [14.4, 50.08],
+            [14.41, 50.09],
+          ],
+        ],
+      },
+    ]
+
+    const result = computePackedUniqueDistances(
+      activities.map((activity) => activity.id),
+      packPaths(
+        activities.map((activity) =>
+          activity.paths && activity.paths.length > 0
+            ? activity.paths
+            : activity.coordinates
+              ? [activity.coordinates]
+              : []
+        )
+      )
+    )
+
+    expect([...result]).toEqual([...referenceImplementation(activities)])
+    expect(result.get("empty")).toBe(0)
+    expect(result.get("revisit")).toBe(0)
   })
 })

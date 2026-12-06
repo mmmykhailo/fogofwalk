@@ -1,13 +1,14 @@
 /// <reference lib="webworker" />
 
-import {
-  computePerActivityUniqueDistances,
-  type UniqueDistanceActivity,
-} from "~/lib/uniqueDistance"
+import { computePackedUniqueDistances } from "~/lib/uniqueDistance"
+import type { PackedPaths } from "~/lib/packedPaths"
 
 export interface UniqueDistanceRequest {
   requestId: number
-  activities: UniqueDistanceActivity[]
+  /** Activity ids in chronological order; `packed` holds their geometry. */
+  ids: string[]
+  /** Transferred, not cloned — see `PackedPaths`. */
+  packed: PackedPaths
 }
 
 export interface UniqueDistanceResponse {
@@ -16,7 +17,7 @@ export interface UniqueDistanceResponse {
 }
 
 self.onmessage = ({ data }: MessageEvent<UniqueDistanceRequest>) => {
-  const distances = computePerActivityUniqueDistances(data.activities)
+  const distances = computePackedUniqueDistances(data.ids, data.packed)
   self.postMessage({
     requestId: data.requestId,
     distances: [...distances],

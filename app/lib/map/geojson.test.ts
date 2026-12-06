@@ -2,7 +2,9 @@ import { describe, expect, test } from "bun:test"
 import {
   activitiesFeatureCollection,
   lapFeatureCollection,
+  retainDisplayLines,
   savedPointsFeatureCollection,
+  simplifyDisplayLine,
 } from "~/lib/map/geojson"
 import { savedPointMarkerImageId } from "~/lib/map/savedPointMarkerImages"
 
@@ -65,6 +67,129 @@ describe("map GeoJSON builders", () => {
         [15.01, 51.01],
       ],
     ])
+  })
+
+  test("renders simplified, cached lines without touching the activity", () => {
+    // A 1 Hz-style straight track: 100 collinear points plus a real corner.
+    const coordinates: [number, number][] = [
+      ...Array.from(
+        { length: 100 },
+        (_, i) => [14 + i * 0.00001, 50] as [number, number]
+      ),
+      [14.00099, 50.001],
+    ]
+    const original = structuredClone(coordinates)
+    const activity = { id: "dense", name: "dense.gpx", coordinates }
+
+    const first = activitiesFeatureCollection([activity])
+    const rendered = (first.features[0]!.geometry as GeoJSON.LineString)
+      .coordinates
+    expect(rendered).toEqual([
+      [14, 50],
+      [14.00099, 50],
+      [14.00099, 50.001],
+    ])
+    // Render-only: fog, stats, hashing, laps and storage keep every point.
+    expect(coordinates).toEqual(original)
+
+    // Rebuilding the collection (every fog update) reuses the same line.
+    const second = activitiesFeatureCollection([activity])
+    expect(
+      (second.features[0]!.geometry as GeoJSON.LineString).coordinates
+    ).toBe(rendered)
+  })
+
+  test("simplifies each disconnected path on its own", () => {
+    const dense = (y: number) =>
+      Array.from({ length: 50 }, (_, i) => [i * 0.00001, y] as [number, number])
+    const north = dense(0)
+    const south = dense(1)
+    const result = activitiesFeatureCollection([
+      {
+        id: "split",
+        name: "split.gpx",
+        coordinates: [...north, ...south],
+        paths: [north, south],
+      },
+    ])
+    // Two separate lines, each reduced to its own endpoints: never one line
+    // bridging the gap between the paths.
+    expect(result.features[0]!.geometry).toEqual({
+      type: "MultiLineString",
+      coordinates: [
+        [north[0]!, north.at(-1)!],
+        [south[0]!, south.at(-1)!],
+      ],
+    })
+  })
+
+  test("reuses display lines across library clones until content changes", () => {
+    const dense = Array.from(
+      { length: 50 },
+      (_, i) => [14 + i * 0.00001, 50] as [number, number]
+    )
+    const activity = {
+      id: "cached",
+      name: "cached.gpx",
+      contentHash: "hash-1",
+      coordinates: dense,
+    }
+    const lineOf = (
+      collection: ReturnType<typeof activitiesFeatureCollection>
+    ) => (collection.features[0]!.geometry as GeoJSON.LineString).coordinates
+
+    const first = lineOf(activitiesFeatureCollection([activity]))
+    // A library commit deep-clones every activity: same id and hash, new arrays.
+    expect(
+      lineOf(activitiesFeatureCollection([structuredClone(activity)]))
+    ).toBe(first)
+
+    // Changed content is simplified again.
+    const moved = {
+      ...activity,
+      contentHash: "hash-2",
+      coordinates: dense.map(
+        ([lng, lat]) => [lng, lat + 1] as [number, number]
+      ),
+    }
+    const movedLine = lineOf(activitiesFeatureCollection([moved]))
+    expect(movedLine).not.toBe(first)
+    expect(movedLine[0]).toEqual([14, 51])
+
+    // Pruned once the activity leaves the library.
+    retainDisplayLines([])
+    expect(
+      lineOf(activitiesFeatureCollection([structuredClone(moved)]))
+    ).not.toBe(movedLine)
+  })
+
+  test("tolerates malformed points instead of throwing", () => {
+    const line = [[0, 0], null, [0.000005, 0], [0.001, 0]] as unknown as [
+      number,
+      number,
+    ][]
+    // A malformed interior point is dropped like any redundant point.
+    expect(simplifyDisplayLine(line)).toEqual([
+      [0, 0],
+      [0.001, 0],
+    ])
+    // A malformed endpoint leaves no baseline, so the span is kept as is.
+    const badEnd = [[0, 0], [0.000001, 0], null] as unknown as [
+      number,
+      number,
+    ][]
+    expect(simplifyDisplayLine(badEnd)).toEqual(badEnd)
+  })
+
+  test("keeps deviations larger than the display tolerance", () => {
+    const corner: [number, number][] = [
+      [0, 0],
+      [0.001, 0.0001],
+      [0.002, 0],
+    ]
+    expect(simplifyDisplayLine(corner)).toEqual(corner)
+    expect(simplifyDisplayLine([[0, 0]])).toEqual([[0, 0]])
+    expect(simplifyDisplayLine([])).toEqual([])
   })
 
   test("omits an invalid lap and emits a usable lap", () => {

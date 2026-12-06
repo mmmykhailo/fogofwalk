@@ -41,13 +41,22 @@ export interface UniqueDistanceProjectionDependencies {
 
 type StatusListener = (status: UniqueDistanceProjectionStatus) => void
 
+/**
+ * Snapshot the activity records the projection reads and replaces.
+ *
+ * Geometry and timestamp arrays are shared, not copied: they are immutable
+ * once an activity is committed, and deep-copying a library of millions of
+ * points (three times per projection) is enough to get the page killed on iOS.
+ * The record and its `stats` are copied so a later in-place metadata or stats
+ * edit cannot leak into a queued or completed projection.
+ */
 function cloneActivities(
   activities: readonly ParsedActivity[]
 ): ParsedActivity[] {
-  if (typeof structuredClone === "function") {
-    return structuredClone([...activities])
-  }
-  return JSON.parse(JSON.stringify(activities)) as ParsedActivity[]
+  return activities.map((activity) => ({
+    ...activity,
+    stats: { ...activity.stats },
+  }))
 }
 
 function cloneSnapshot(snapshot: LibrarySnapshot): LibrarySnapshot {

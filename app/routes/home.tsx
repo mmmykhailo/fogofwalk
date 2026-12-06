@@ -52,6 +52,7 @@ import {
   useFogStatus,
 } from "~/lib/mapStore"
 import { createActivityImportService } from "~/lib/activities/import/service"
+import { stagePendingFiles, takePendingFiles } from "~/lib/pendingFiles"
 import type { LibraryCommit } from "~/lib/activities/libraryEvents"
 import {
   beginImport,
@@ -247,7 +248,8 @@ export async function clientAction({ request }: Route.ClientActionArgs) {
   const intent = formData.get("intent") as string
 
   if (intent === "add-files") {
-    const files = formData.getAll("files") as File[]
+    // Staged rather than submitted: see `~/lib/pendingFiles`.
+    const files = takePendingFiles(formData.get("filesToken"))
     const operationId = createUuid()
     const startedAt = Date.now()
     beginImport(operationId, files.length)
@@ -1158,12 +1160,8 @@ export default function Home() {
     const formData = new FormData()
     formData.append("intent", "add-files")
     formData.append("mode", mode)
-    for (const file of files) formData.append("files", file)
-    fetcher.submit(formData, {
-      method: "post",
-      action: "/map",
-      encType: "multipart/form-data",
-    })
+    formData.append("filesToken", stagePendingFiles(files))
+    fetcher.submit(formData, { method: "post", action: "/map" })
   }
 
   function handleClearActivities() {
@@ -1216,12 +1214,8 @@ export default function Home() {
     const formData = new FormData()
     formData.append("intent", "add-files")
     formData.append("mode", fogMode)
-    formData.append("files", file)
-    fetcher.submit(formData, {
-      method: "post",
-      action: "/map",
-      encType: "multipart/form-data",
-    })
+    formData.append("filesToken", stagePendingFiles([file]))
+    fetcher.submit(formData, { method: "post", action: "/map" })
   }
 
   function handleFogModeChange(newMode: FogMode) {

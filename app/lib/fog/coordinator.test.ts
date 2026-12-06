@@ -305,4 +305,33 @@ describe("FogCoordinator", () => {
     expect(snapshots).toHaveLength(0)
     expect(coordinator.completedSnapshot).toBeNull()
   })
+
+  test("projects only worker fields and shares geometry instead of copying it", () => {
+    const { coordinator, requests } = setup()
+    const split: FogWorkerActivity & { pointTimestamps?: number[] } = {
+      ...activity("split"),
+      paths: [[[14, 50]], [[15, 51]]],
+      pointTimestamps: [1, 2],
+    }
+    coordinator.schedule(input(1, 1, "corridor", [split]), {
+      forceRebuild: true,
+    })
+
+    const [sent] = requests[0]!.activities
+    expect(Object.keys(sent!).sort()).toEqual([
+      "coordinates",
+      "id",
+      "name",
+      "paths",
+    ])
+    // The snapshot is held for the whole run and as the next append base;
+    // deep-copying a large library there would duplicate every point.
+    expect(sent!.coordinates).toBe(split.coordinates)
+    expect(sent!.paths).toBe(split.paths)
+    expect(coordinator.completedSnapshot).toBeNull()
+    coordinator.handleReply(reply(requests[0]!))
+    expect(coordinator.completedSnapshot!.activities[0]!.coordinates).toBe(
+      split.coordinates
+    )
+  })
 })

@@ -10,6 +10,8 @@ import { sortActivities } from "~/lib/statsAggregator"
 import { emptyBoundedFog } from "~/lib/fog/engine/aggregate"
 import type { FogRenderData } from "~/lib/fog/protocol"
 import { createFogCoordinator } from "~/lib/fog/coordinator"
+import { encodeFogRequest } from "~/lib/fog/wire"
+import { retainDisplayLines } from "~/lib/map/geojson"
 import { pathsForActivity } from "~shared/activityContract"
 import { createActivityLibrary } from "~/lib/activities/library"
 import type {
@@ -568,7 +570,8 @@ export const fogCoordinator = createFogCoordinator(
   {
     send: (request) => {
       if (!mapStore.worker) throw new Error("Fog worker is unavailable")
-      mapStore.worker.postMessage(request)
+      const { message, transfer } = encodeFogRequest(request)
+      mapStore.worker.postMessage(message, transfer)
     },
   },
   {
@@ -918,6 +921,7 @@ function applyLibrarySnapshot(
     change?.domains.membership
   ) {
     mapStore.activities = cloneActivities(snapshot.activities)
+    retainDisplayLines(mapStore.activities)
     mapStore.uniqueDistanceProjectionRevision = null
   } else if (change?.domains.metadata) {
     mapStore.activities = mergeMetadataSnapshot(

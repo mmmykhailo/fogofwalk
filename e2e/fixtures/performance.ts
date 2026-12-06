@@ -217,15 +217,17 @@ export async function installPerformanceCounters(page: Page): Promise<void> {
       options?: Transferable[] | StructuredSerializeOptions
     ): void {
       if (message != null && typeof message === "object") {
+        // `UniqueDistanceRequest` (app/workers/uniqueDistanceWorker.ts) has a
+        // numeric requestId and an `ids` list; fog requests use string ids.
         const request = message as {
           requestId?: unknown
-          activities?: unknown
+          ids?: unknown
           type?: unknown
           kind?: unknown
         }
         if (
           typeof request.requestId === "number" &&
-          Array.isArray(request.activities) &&
+          Array.isArray(request.ids) &&
           request.type === undefined
         ) {
           counters.uniqueDistanceWorkerRequests++

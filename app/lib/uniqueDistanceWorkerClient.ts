@@ -1,5 +1,6 @@
 import type { ParsedActivity } from "~/types/activities"
 import { pathsForActivity } from "~shared/activityContract"
+import { packPaths, packedPathsTransferables } from "~/lib/packedPaths"
 import type {
   UniqueDistanceRequest,
   UniqueDistanceResponse,
@@ -46,12 +47,22 @@ export function computeUniqueDistancesInWorker(
   const requestId = ++nextRequestId
   return new Promise((resolve, reject) => {
     pending.set(requestId, { resolve, reject })
-    getWorker().postMessage({
-      requestId,
-      activities: activities.map((activity) => ({
-        id: activity.id,
-        paths: pathsForActivity(activity),
-      })),
-    } satisfies UniqueDistanceRequest)
+    try {
+      // Geometry crosses packed and transferred rather than cloned: a library
+      // of millions of points would otherwise be duplicated on both sides.
+      const packed = packPaths(activities.map(pathsForActivity))
+      getWorker().postMessage(
+        {
+          requestId,
+          ids: activities.map((activity) => activity.id),
+          packed,
+        } satisfies UniqueDistanceRequest,
+        packedPathsTransferables(packed)
+      )
+    } catch (error) {
+      // Nothing was sent, so no reply will ever settle this request.
+      pending.delete(requestId)
+      reject(error instanceof Error ? error : new Error(String(error)))
+    }
   })
 }
