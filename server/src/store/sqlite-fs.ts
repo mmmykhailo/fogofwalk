@@ -10,7 +10,7 @@
  */
 
 import { Database } from "bun:sqlite"
-import { $ } from "bun"
+import { rm } from "node:fs/promises"
 
 import type {
   AdminAccessRequest,
@@ -100,6 +100,31 @@ export function userBlobDir(dataDir: string, userId: string): string {
     throw new Error(`unsafe user id: ${JSON.stringify(userId)}`)
   }
   return `${stripTrailingSlash(dataDir)}/blobs/${userId}`
+}
+
+/**
+ * Recursively removes a directory; a missing one counts as removed.
+ *
+ * Uses `node:fs` rather than Bun Shell's `rm`, which is unreliable on Windows:
+ * it rejects a path containing `..` ("Invalid argument", as a relative
+ * `DATA_DIR` such as `../data` produces), treats a name starting with `-` as an
+ * option, and for `./name` exits 0 without deleting anything. A failure is
+ * reported instead of swallowed, because callers rely on this for erasing a
+ * user's data.
+ */
+export async function removeDirectory(dir: string): Promise<boolean> {
+  try {
+    await rm(dir, {
+      recursive: true,
+      force: true,
+      maxRetries: 3,
+      retryDelay: 100,
+    })
+    return true
+  } catch (error) {
+    console.error(`failed to remove ${dir}:`, error)
+    return false
+  }
 }
 
 function stripTrailingSlash(value: string): string {
@@ -556,11 +581,8 @@ export class SqliteFsStore implements ServerStore {
     this.achievementPrevalenceCache.invalidate()
 
     if (!isSafeUserId(userId)) return
-    const dir = userBlobDir(this.dataDir, userId)
-    // Bun Shell (built in — no node:fs). Interpolations are escaped by Bun,
-    // and `userId` was validated above, so this cannot expand into anything
-    // but the one directory.
-    await $`rm -rf ${dir}`.quiet().nothrow()
+    // `userId` was validated above, so this is exactly the one directory.
+    await removeDirectory(userBlobDir(this.dataDir, userId))
   }
 
   async getAccessRequest(userId: string): Promise<StoredAccessRequest | null> {

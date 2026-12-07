@@ -9,8 +9,8 @@ import {
 import {
   ADMIN_LOGIN,
   API_URL,
-  LOCAL_LOGIN_POOL,
   LOGINS_PER_WORKER,
+  localLogin,
   WEB_URL,
 } from "./ports"
 import { createAppPage, type AppPage } from "./app-page"
@@ -161,9 +161,7 @@ export const test = base.extend<Fixtures>({
         `worker ${testInfo.workerIndex} ran more than ${LOGINS_PER_WORKER} tests; widen the login pool`
       )
     }
-    await use(
-      LOCAL_LOGIN_POOL[testInfo.workerIndex * LOGINS_PER_WORKER + offset]
-    )
+    await use(localLogin(testInfo.workerIndex, offset))
   },
 
   app: async ({ page, context, login, request }, use) => {

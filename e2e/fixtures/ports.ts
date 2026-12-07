@@ -23,12 +23,16 @@ export const WEB_URL_SERVERLESS = `http://localhost:${WEB_PORT_SERVERLESS}`
  * cannot see each other's activities.
  */
 export const LOGINS_PER_WORKER = 64
-const MAX_WORKERS = 16
 
-export const LOCAL_LOGIN_POOL = Array.from(
-  { length: LOGINS_PER_WORKER * MAX_WORKERS },
-  (_, i) => `e2e-${i}`
-)
+/**
+ * The login for the `offset`-th test of a worker. Derived rather than read from
+ * a fixed-size pool: Playwright replaces a worker after every failed test and
+ * gives the replacement a new, ever-growing index, so a bounded pool ran out
+ * after a handful of failures and every later test signed in as `undefined`.
+ */
+export function localLogin(workerIndex: number, offset: number): string {
+  return `e2e-${workerIndex * LOGINS_PER_WORKER + offset}`
+}
 
 /** The dedicated local administrator that approves test access requests. */
 export const ADMIN_LOGIN = "e2e-admin"

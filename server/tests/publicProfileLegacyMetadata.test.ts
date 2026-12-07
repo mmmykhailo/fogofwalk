@@ -2,7 +2,7 @@ import { afterAll, describe, expect, test } from "bun:test"
 
 import type { ActivityMeta } from "~shared/api"
 
-import { createSqliteFsStore } from "../src/store/sqlite-fs"
+import { createSqliteFsStore, removeDirectory } from "../src/store/sqlite-fs"
 import { gzipActivity, makeActivity } from "./helpers"
 
 const tmpDir = `${import.meta.dir}/../.tmp-public-profile-${crypto.randomUUID()}`
@@ -58,5 +58,5 @@ describe("public profile legacy metadata", () => {
 })
 
 afterAll(async () => {
-  await Bun.$`rm -rf ${tmpDir}`.quiet().nothrow()
+  await removeDirectory(tmpDir)
 })

@@ -32,8 +32,10 @@ export const PhotoPermanenceCopy: Story = {
     const dialog = await within(document.body).findByRole("dialog", {
       name: "Clear photos?",
     })
-    await expect(dialog).toHaveTextContent("local-only")
-    await expect(dialog).toHaveTextContent("cannot be recovered")
+    await expect(dialog).toHaveTextContent(
+      "permanently removed from this instance"
+    )
+    await expect(dialog).toHaveTextContent("re-import them")
     await expect(dialog).not.toHaveTextContent("server")
     await userEvent.click(
       within(dialog).getByRole("button", { name: "Cancel" })
