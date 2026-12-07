@@ -363,6 +363,24 @@ describe("positive fog mask layer", () => {
     expect(fakeGl.state.bufferData).toHaveLength(uploadCount + 1)
   })
 
+  test("forces MapLibre to redraw tile clipping masks after the fog pass", () => {
+    const fakeGl = createFakeGl()
+    const fakeMap = createFakeMap()
+    const painter = { currentStencilSource: "activities-source" as unknown }
+    ;(fakeMap.map as unknown as { painter: typeof painter }).painter = painter
+    const layer = createFogMaskLayer({
+      type: "FeatureCollection",
+      features: [],
+    })
+
+    layer.onAdd?.(fakeMap.map, fakeGl.gl)
+    layer.render?.(fakeGl.gl, {
+      defaultProjectionData: { mainMatrix: identityMatrix() },
+    } as never)
+
+    expect(painter.currentStencilSource).toBeUndefined()
+  })
+
   test("uses a clip-space world quad for both world passes", () => {
     const fakeGl = createFakeGl()
     const fakeMap = createFakeMap()

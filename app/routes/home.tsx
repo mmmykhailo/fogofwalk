@@ -1330,7 +1330,10 @@ export default function Home() {
           <ErrorBoundary>
             <MapView
               showActivities={showActivities}
-              showTrails={showTrails}
+              // The plain style hides the terrain; trail networks would
+              // give it away, so the overlay is suppressed without losing
+              // the switch value.
+              showTrails={showTrails && mapMode !== "plain"}
               showFog={showFog}
               onMapReady={() => setMapReady(true)}
               onProcessingComplete={handleProcessingComplete}

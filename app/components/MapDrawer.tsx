@@ -14,6 +14,7 @@ import {
   CloudIcon,
   GlobeIcon,
   MountainsIcon,
+  DotsNineIcon,
   NavigationArrowIcon,
   MapPinIcon,
   ShieldCheckIcon,
@@ -233,7 +234,8 @@ export function MapDrawer({
                 />
                 <span className="flex-1 text-sm">Show trails</span>
                 <Switch
-                  checked={showTrails}
+                  checked={showTrails && mapMode !== "plain"}
+                  disabled={mapMode === "plain"}
                   onCheckedChange={onShowTrailsChange}
                   aria-label="Show trails"
                 />
@@ -347,6 +349,15 @@ export function MapDrawer({
                     title="Terrain"
                   >
                     <MountainsIcon size={13} />
+                  </Button>
+                  <Button
+                    size="icon"
+                    variant={mapMode === "plain" ? "default" : "ghost"}
+                    className="h-6 w-6"
+                    onClick={() => onMapModeChange("plain")}
+                    title="Plain"
+                  >
+                    <DotsNineIcon size={13} />
                   </Button>
                 </div>
               </div>

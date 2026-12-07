@@ -38,7 +38,9 @@ export function MapControlsSection() {
         ))}
         <li>
           <strong className="text-foreground">Map style</strong> — switch
-          between the standard map and satellite imagery with 3D terrain relief
+          between the standard map, satellite imagery with 3D terrain relief,
+          and a plain patterned background that hides terrain, streets, and
+          place names (trails are unavailable there)
         </li>
       </ul>
       <p>

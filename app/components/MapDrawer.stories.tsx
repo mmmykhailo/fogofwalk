@@ -69,6 +69,36 @@ export const TrailToggleAvailable: Story = {
   },
 }
 
+export const PlainStyleDisablesTrails: Story = {
+  render: () => {
+    setServerless()
+    return (
+      <MapDrawerStoryHarness
+        drawerProps={makeDrawerProps({
+          mapMode: "plain",
+          showTrails: true,
+          onShowTrailsChange,
+        })}
+      />
+    )
+  },
+  play: async () => {
+    onShowTrailsChange.mockClear()
+    const drawer = within(document.body)
+    await userEvent.click(
+      await drawer.findByRole("button", { name: "Open drawer" })
+    )
+    const trailSwitch = await drawer.findByRole("switch", {
+      name: "Show trails",
+    })
+    // The stored switch value stays on; the plain style only suppresses it.
+    await expect(trailSwitch).not.toBeChecked()
+    await expect(trailSwitch).toHaveAttribute("aria-disabled", "true")
+    fireEvent.click(trailSwitch)
+    await expect(onShowTrailsChange).not.toHaveBeenCalled()
+  },
+}
+
 export const PopulatedWithPhotosAndSavedPoints: Story = {
   render: () => {
     setServerless()
@@ -239,6 +269,8 @@ export const TogglesActionsAndNestedClear: Story = {
     await expect(onShowFogChange).toHaveBeenCalledWith(false, switchEvent)
     await expect(onFogModeChange).toHaveBeenCalledWith("fill")
     await expect(onMapModeChange).toHaveBeenCalledWith("relief")
+    fireEvent.click(await drawer.findByRole("button", { name: "Plain" }))
+    await expect(onMapModeChange).toHaveBeenCalledWith("plain")
     await expect(onShowPhotosChange).toHaveBeenCalledWith(false, switchEvent)
     await expect(onShowSavedPointsChange).toHaveBeenCalledWith(
       false,

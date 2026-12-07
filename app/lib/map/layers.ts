@@ -11,6 +11,11 @@ import { activitiesFeatureCollection } from "~/lib/map/geojson"
 import { createFogMaskLayer } from "~/lib/map/fogMaskLayer"
 import { ensureSavedPointMarkerImages } from "~/lib/map/savedPointMarkerImages"
 import { ensureTrailLayers, removeTrailLayers } from "~/lib/map/trails/layers"
+import {
+  ensurePlainPatternImage,
+  PLAIN_PATTERN_IMAGE_ID,
+} from "~/lib/map/plainPattern"
+import { ORDERED_TRAIL_LAYER_IDS } from "~/constants/trails"
 import type { MapMode } from "~/types/activities"
 
 export const MAP_SOURCE_IDS = {
@@ -27,6 +32,7 @@ export const MAP_LAYER_IDS = {
   savedPointMarker: "saved-points-marker-layer",
   savedPointHit: "saved-points-hit-layer",
   lap: "lap-layer",
+  plainPattern: "plain-pattern-layer",
 } as const
 
 export const SAVED_POINT_LAYER_IDS = [
@@ -62,6 +68,39 @@ export function setupMapLayers(
     map.setTerrain({ source: "terrain-source", exaggeration: 2.5 })
   }
 
+  // A diffed `setStyle` keeps the custom fog layer but appends the new basemap
+  // layers above it. Lift it back over the basemap before anything is inserted
+  // relative to it.
+  if (mode !== "relief" && map.getLayer(MAP_LAYER_IDS.fog)) {
+    map.moveLayer(
+      MAP_LAYER_IDS.fog,
+      map.getLayer(MAP_LAYER_IDS.activities)
+        ? MAP_LAYER_IDS.activities
+        : undefined
+    )
+  }
+
+  if (mode === "plain") {
+    ensurePlainPatternImage(map)
+    if (!map.getLayer(MAP_LAYER_IDS.plainPattern)) {
+      // Keep the pattern directly above the solid background, below any
+      // custom layer that survived a WebGL context restoration.
+      const beforeId = [
+        ...ORDERED_TRAIL_LAYER_IDS,
+        MAP_LAYER_IDS.fog,
+        MAP_LAYER_IDS.activities,
+      ].find((id) => map.getLayer(id))
+      map.addLayer(
+        {
+          id: MAP_LAYER_IDS.plainPattern,
+          type: "background",
+          paint: { "background-pattern": PLAIN_PATTERN_IMAGE_ID },
+        },
+        beforeId
+      )
+    }
+  }
+
   if (options.showTrails) {
     ensureTrailLayers(map)
   } else {
@@ -77,8 +116,6 @@ export function setupMapLayers(
         createFogMaskLayer(mapStore.fogData ?? worldFogGeoJSON()),
         beforeId
       )
-    } else if (map.getLayer(MAP_LAYER_IDS.activities)) {
-      map.moveLayer(MAP_LAYER_IDS.fog, MAP_LAYER_IDS.activities)
     }
   }
 

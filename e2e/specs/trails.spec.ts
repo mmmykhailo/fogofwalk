@@ -101,6 +101,57 @@ async function styleLayerIds(page: Page): Promise<string[]> {
   })
 }
 
+async function styleSourceIds(page: Page): Promise<string[]> {
+  return page.evaluate(() => {
+    const map = window.__fogofwalkE2eMap
+    if (!map) throw new Error("MapLibre test handle is unavailable")
+    return Object.keys(map.getStyle().sources ?? {}).sort()
+  })
+}
+
+// Midpoint of the `makeGpxSet(1)` activity, which is one straight segment.
+const PLAIN_ACTIVITY_POINT: [number, number] = [13.455, 52.554]
+
+/** True when the canvas pixel at `coordinate` is the orange activity line. */
+async function isActivityLinePixel(
+  page: Page,
+  coordinate: [number, number]
+): Promise<boolean> {
+  return page.evaluate((lngLat: [number, number]) => {
+    const map = window.__fogofwalkE2eMap
+    if (!map) throw new Error("MapLibre test handle is unavailable")
+    const point = map.project(lngLat)
+    const canvas = map.getCanvas()
+    const gl =
+      (canvas.getContext("webgl2") as WebGL2RenderingContext | null) ??
+      (canvas.getContext("webgl") as WebGLRenderingContext | null)
+    if (!gl) throw new Error("MapLibre WebGL context is unavailable")
+    const scaleX = canvas.width / canvas.clientWidth
+    const scaleY = canvas.height / canvas.clientHeight
+    const x = Math.round(point.x * scaleX)
+    const y = canvas.height - 1 - Math.round(point.y * scaleY)
+    // Sample a small neighbourhood: the line is only two pixels wide.
+    const size = 5
+    const pixels = new Uint8Array(size * size * 4)
+    gl.readPixels(
+      Math.max(0, x - 2),
+      Math.max(0, y - 2),
+      size,
+      size,
+      gl.RGBA,
+      gl.UNSIGNED_BYTE,
+      pixels
+    )
+    for (let offset = 0; offset < pixels.length; offset += 4) {
+      const red = pixels[offset]!
+      const green = pixels[offset + 1]!
+      const blue = pixels[offset + 2]!
+      if (red > 200 && red - blue > 90 && red - green > 60) return true
+    }
+    return false
+  }, coordinate)
+}
+
 function layerIndex(ids: string[], id: string): number {
   const index = ids.indexOf(id)
   if (index < 0) throw new Error(`Missing expected layer: ${id}`)
@@ -302,6 +353,72 @@ test.describe("Maptoolkit trail overlay", () => {
     await waitForMapIdle(app.page)
     await assertTrailFeatures(app.page)
     await assertTrailOrder(app.page, true)
+  })
+
+  test("plain style hides the basemap and trails but keeps activity lines", async ({
+    app,
+  }) => {
+    await installTrailTiles(app.page)
+    await installSavedMapPosition(app.page, TRAIL_TEST_ZOOM)
+    await app.goto()
+    await assertTrailFeatures(app.page)
+    await app.importActivities(1)
+    await app.waitForImportToSettle()
+
+    await app.openDrawer()
+    await app.drawer.getByTitle("Plain").click()
+    const trailSwitch = app.drawer.getByRole("switch", { name: "Show trails" })
+    await expect(trailSwitch).not.toBeChecked()
+    await expect(trailSwitch).toBeDisabled()
+    await app.closeDrawer()
+    await waitForMapIdle(app.page)
+
+    await expect
+      .poll(() => resourceState(app.page))
+      .toEqual({
+        layers: [false, false, false],
+        source: false,
+        logoCount: 0,
+      })
+    // No basemap or trail source is left: only the app's own GeoJSON sources.
+    expect(await styleSourceIds(app.page)).toEqual([
+      "activities-source",
+      "lap-source",
+      "saved-points-source",
+    ])
+    const plainIds = await styleLayerIds(app.page)
+    expect(plainIds.slice(0, 2)).toEqual([
+      "plain-background-layer",
+      "plain-pattern-layer",
+    ])
+    expect(layerIndex(plainIds, "plain-pattern-layer")).toBeLessThan(
+      layerIndex(plainIds, "fog-layer")
+    )
+    expect(layerIndex(plainIds, "fog-layer")).toBeLessThan(
+      layerIndex(plainIds, "activities-layer")
+    )
+
+    // With no other tiled source below the fog, the fog's stencil pass used to
+    // clip the activity lines away entirely.
+    await setCamera(app.page, PLAIN_ACTIVITY_POINT, 15)
+    await expect
+      .poll(() => isActivityLinePixel(app.page, PLAIN_ACTIVITY_POINT))
+      .toBe(true)
+
+    await app.openDrawer()
+    await app.drawer.getByTitle("Standard").click()
+    await expect(trailSwitch).toBeChecked()
+    await expect(trailSwitch).toBeEnabled()
+    await app.closeDrawer()
+    await waitForMapIdle(app.page)
+
+    await expect
+      .poll(() => isActivityLinePixel(app.page, PLAIN_ACTIVITY_POINT))
+      .toBe(true)
+    await setCamera(app.page, TRAIL_TEST_CENTER, TRAIL_TEST_ZOOM)
+    await assertTrailFeatures(app.page)
+    await assertTrailOrder(app.page, true)
+    expect(await styleLayerIds(app.page)).not.toContain("plain-pattern-layer")
   })
 
   test("rehydrates the overlay after WebGL context restoration", async ({

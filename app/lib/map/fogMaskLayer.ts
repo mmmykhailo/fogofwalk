@@ -279,6 +279,22 @@ function drawBuffer(
   gl.disableVertexAttribArray(lowAttribute)
 }
 
+/**
+ * The fog pass overwrites the stencil buffer MapLibre shares with its tile
+ * clipping masks. MapLibre skips redrawing those masks while the next clipped
+ * layer uses the source it rendered last, which is the case when no basemap or
+ * trail source sits below the fog: the activity lines are then clipped against
+ * fog stencil values and disappear. Forgetting the last source forces the masks
+ * to be redrawn. There is no public API for this, so the private painter field
+ * is touched defensively.
+ */
+export function invalidateTileClippingMasks(map: maplibregl.Map | null): void {
+  const painter = (
+    map as unknown as { painter?: { currentStencilSource?: string } } | null
+  )?.painter
+  if (painter) painter.currentStencilSource = undefined
+}
+
 export interface FogMaskLayer extends maplibregl.CustomLayerInterface {
   setData(data: FogRenderData): void
 }
@@ -541,6 +557,7 @@ export function createFogMaskLayer(initialData: FogRenderData): FogMaskLayer {
       nextGl.depthMask(true)
       nextGl.bindBuffer(nextGl.ARRAY_BUFFER, null)
       nextGl.useProgram(null)
+      invalidateTileClippingMasks(map)
     },
     onRemove(nextMap, nextGl) {
       if (contextLostHandler) {
