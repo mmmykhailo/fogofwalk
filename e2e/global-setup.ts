@@ -51,14 +51,46 @@ export default async function globalSetup() {
   try {
     await waitForHealth(`${API_URL}/health`, "sync server", server)
   } catch (error) {
-    server.kill()
-    rmSync(dataDir, { recursive: true, force: true })
+    await stopServer(server)
+    removeDataDir(dataDir)
     throw error
   }
 
-  return () => {
+  return async () => {
+    await stopServer(server)
+    removeDataDir(dataDir)
+  }
+}
+
+/** Resolves once the server process has actually exited, not merely been signalled. */
+function stopServer(server: ChildProcess): Promise<void> {
+  if (server.exitCode !== null || server.signalCode !== null) {
+    return Promise.resolve()
+  }
+  return new Promise<void>((resolve) => {
+    const giveUp = setTimeout(resolve, 5_000)
+    server.once("exit", () => {
+      clearTimeout(giveUp)
+      resolve()
+    })
     server.kill()
-    rmSync(dataDir, { recursive: true, force: true })
+  })
+}
+
+/**
+ * Windows releases the SQLite file handles a moment after the process exits,
+ * so removal is retried. A leftover temp directory must not fail the run.
+ */
+function removeDataDir(dataDir: string): void {
+  try {
+    rmSync(dataDir, {
+      recursive: true,
+      force: true,
+      maxRetries: 10,
+      retryDelay: 200,
+    })
+  } catch (error) {
+    console.warn(`could not remove ${dataDir}:`, error)
   }
 }
 
