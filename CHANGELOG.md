@@ -2,6 +2,14 @@
 
 All notable changes to Fog of Walk are documented here.
 
+## [0.11.0] - 2026-12-07
+
+### Changed
+
+- fix user blob removal on windows and test failures (#47)
+- add plain map style (#46)
+- reduce memory pressure for large imports on ios (#45)
+
 ## [0.10.0] - 2026-09-25
 
 ### Changed
