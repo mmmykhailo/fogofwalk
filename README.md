@@ -23,7 +23,7 @@ Import your GPS activity files and timestamped photos, and watch the fog of war 
 - Optional public profiles with public activities, saved points, and achievements
 - **Persistent** — activities, photos, saved points, and fog survive page reloads (IndexedDB + localStorage)
 - Map position and zoom remembered between sessions
-- Standard and satellite map styles, 3D terrain relief, and an optional current-location marker
+- Standard, satellite, and plain (no terrain or labels) map styles, 3D terrain relief, and an optional current-location marker
 - Installable PWA — share a GPX or FIT straight from another app into Fog of Walk, and keep working offline after the first load
 - Optional GitHub sign-in and cross-device activity and saved-point sync when a server is configured
 

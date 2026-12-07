@@ -146,6 +146,17 @@ sources. A style change or WebGL-context replacement destroys custom state, so
 `setupMapLayers` must re-add fog, activities, lap highlighting, saved points,
 and marker images; photo DOM markers are rebuilt separately.
 
+The experimental `plain` map mode (`PLAIN_STYLE` in `app/lib/map/styles.ts`)
+is a source-less style: one solid background layer and no terrain, roads, or
+labels, so it makes no basemap requests. `setupMapLayers` registers the
+generated dot tile from `app/lib/map/plainPattern.ts` and adds
+`plain-pattern-layer` directly above the background so panning and zooming stay
+perceptible. Fog, activities, and saved points behave as in the flat mode.
+Trail networks would reveal the terrain, so `home.tsx` passes
+`showTrails: false` to the map while the plain mode is active and the drawer
+switch is disabled; the stored switch value is kept and applies again in the
+other modes.
+
 Saved points render as one atomic shared symbol marker per point, with the
 white centre, coloured body, and white outer stroke kept together. Marker
 stacking uses sanitized `createdAt` values, and the shared transparent hit layer

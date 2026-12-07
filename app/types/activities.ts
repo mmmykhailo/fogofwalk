@@ -15,7 +15,7 @@ import type { ParsedActivity } from "~shared/activities"
 import type { FogReply, FogRequest } from "~/lib/fog/protocol"
 
 export type FogMode = "corridor" | "fill"
-export type MapMode = "flat" | "relief"
+export type MapMode = "flat" | "relief" | "plain"
 
 /** The only activity fields the fog worker needs to build and report geometry. */
 export type FogWorkerActivity = Pick<

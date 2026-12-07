@@ -26,6 +26,7 @@ import {
   TRAIL_WALKING_NETWORKS,
 } from "~/constants/trails"
 import { SAVED_POINT_COLORS } from "~shared/saved-points"
+import { PLAIN_PATTERN_IMAGE_ID } from "~/lib/map/plainPattern"
 
 function createFakeMap() {
   const sources = new Map<string, unknown>()
@@ -326,6 +327,62 @@ describe("saved-point map layers", () => {
       Object.values(TRAIL_LAYER_IDS).some((id) => fake.layers.has(id))
     ).toBe(false)
     expect(fake.controls).toHaveLength(0)
+  })
+
+  test("adds the plain pattern once, below fog and activities", () => {
+    const fake = createFakeMap()
+
+    setupMapLayers(fake.map as never, "plain", { showTrails: false })
+
+    expect(fake.images.has(PLAIN_PATTERN_IMAGE_ID)).toBe(true)
+    expect(fake.layers.get(MAP_LAYER_IDS.plainPattern)).toMatchObject({
+      type: "background",
+      paint: { "background-pattern": PLAIN_PATTERN_IMAGE_ID },
+    })
+    expect(fake.layerOrder[0]).toBe(MAP_LAYER_IDS.plainPattern)
+    expect(fake.layerOrder.indexOf(MAP_LAYER_IDS.fog)).toBeLessThan(
+      fake.layerOrder.indexOf(MAP_LAYER_IDS.activities)
+    )
+
+    const layerCount = fake.layers.size
+    const imageAdditionCount = fake.addedImages.length
+    setupMapLayers(fake.map as never, "plain", { showTrails: false })
+    expect(fake.layers.size).toBe(layerCount)
+    expect(fake.addedImages).toHaveLength(imageAdditionCount)
+  })
+
+  test("inserts a missing plain pattern below surviving custom layers", () => {
+    const fake = createFakeMap()
+    fake.map.addLayer({ id: MAP_LAYER_IDS.fog })
+    fake.map.addLayer({ id: MAP_LAYER_IDS.activities })
+
+    setupMapLayers(fake.map as never, "plain", { showTrails: false })
+
+    expect(fake.layerOrder[0]).toBe(MAP_LAYER_IDS.plainPattern)
+  })
+
+  test("lifts a fog layer that survived a style change above the new basemap", () => {
+    const fake = createFakeMap()
+    fake.map.addLayer({ id: MAP_LAYER_IDS.fog })
+    fake.map.addLayer({ id: "basemap-layer" })
+
+    setupMapLayers(fake.map as never, "flat", { showTrails: false })
+
+    expect(fake.layerOrder.indexOf("basemap-layer")).toBeLessThan(
+      fake.layerOrder.indexOf(MAP_LAYER_IDS.fog)
+    )
+    expect(fake.layerOrder.indexOf(MAP_LAYER_IDS.fog)).toBeLessThan(
+      fake.layerOrder.indexOf(MAP_LAYER_IDS.activities)
+    )
+  })
+
+  test("does not add the plain pattern to other styles", () => {
+    const fake = createFakeMap()
+
+    setupMapLayers(fake.map as never, "flat", { showTrails: false })
+
+    expect(fake.layers.has(MAP_LAYER_IDS.plainPattern)).toBe(false)
+    expect(fake.images.has(PLAIN_PATTERN_IMAGE_ID)).toBe(false)
   })
 
   test("restores flat fog before existing activities and removes it in relief", () => {
