@@ -578,6 +578,9 @@ describe("activity summary storage recovery", () => {
       )
     ).rejects.toThrow()
 
+    // Give a transaction that was left to finish by itself time to do so.
+    await new Promise((resolve) => setTimeout(resolve, 10))
+
     // Geometry without its record is the state the pairing exists to prevent.
     const database = fakeIndexedDb.database!
     expect(database.raw("activities").has("remote")).toBe(false)
