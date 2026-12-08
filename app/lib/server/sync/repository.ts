@@ -106,9 +106,11 @@ export interface SyncRepository {
   /** Reclaim effects left leased by a page that was unloaded. */
   recoverInFlightOutbox?(): Promise<number>
   /**
-   * Mark unfinished effects as complete because they can no longer run: the
-   * plan that produced them was replaced. An effect another tab still holds
-   * under a live lease is left alone. Returns how many were retired.
+   * Delete unfinished effects that can no longer run because the plan that
+   * produced them was replaced. They are removed, not completed: the effect
+   * never ran, and a completed row would satisfy a later plan that produces
+   * the same key. An effect another tab still holds under a live lease is
+   * left alone. Returns how many were retired.
    */
   retireOutbox?(ids: readonly string[], now: number): Promise<number>
   completeOutbox(id: string, leaseId: string): Promise<boolean>
@@ -334,17 +336,6 @@ function canClaim(item: SyncOutboxItem, now: number): boolean {
 function canRetire(item: SyncOutboxItem, now: number): boolean {
   if (item.status === "pending" || item.status === "retryable") return true
   return item.status === "in-flight" && (item.leaseUntil ?? 0) <= now
-}
-
-function retiredItem(item: SyncOutboxItem, now: number): SyncOutboxItem {
-  return {
-    ...item,
-    status: "complete",
-    updatedAt: now,
-    leaseId: undefined,
-    leaseOwner: undefined,
-    leaseUntil: undefined,
-  }
 }
 
 function claimItem(
@@ -735,7 +726,7 @@ export function createIndexedDbSyncRepository(
       ) {
         continue
       }
-      store.put(retiredItem(item, now))
+      store.delete(item.id)
       retired++
     }
     await transactionResult(tx)
@@ -1141,7 +1132,7 @@ export function createMemorySyncRepository(
       ) {
         continue
       }
-      items.set(id, retiredItem(item, timestamp))
+      items.delete(id)
       retired++
     }
     return retired

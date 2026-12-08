@@ -89,6 +89,17 @@ export interface SyncExecutorOptions {
   downloadCommitPoints?: number
   signal?: AbortSignal
   onProgress?: (progress: SyncExecutorProgress) => void
+  /**
+   * Called as soon as downloaded or remotely deleted activities are stored.
+   * Batches are durable before the run ends, so a run that fails afterwards
+   * has still changed the library and returns no result to say so.
+   */
+  onLibraryChange?: (change: SyncLibraryChange) => void
+}
+
+export interface SyncLibraryChange {
+  downloadedCount: number
+  deletedIds: string[]
 }
 
 export interface SyncEffectFailure {
@@ -648,12 +659,25 @@ function stateAfterPage(
   const cursor = canAdvance ? plan.nextState.cursor : base.cursor
   // Once the cursor has moved past the page, its downloads are ordinary
   // server-known activities and the in-flight record has done its job.
+  // While the cursor is held, a hash also leaves the record once its
+  // tombstone has been applied: a copy that appears afterwards is the user's
+  // own re-import, not the server's.
   const { receivedHashes, ...rest } = base
+  const deleted = new Set(
+    plan.intents.flatMap((intent) =>
+      intent.type === "apply-remote-tombstone" &&
+      completedIntentIds.has(intent.intentId)
+        ? [intent.contentHash]
+        : []
+    )
+  )
+  const stillReceived =
+    cursor === base.cursor
+      ? (receivedHashes ?? []).filter((hash) => !deleted.has(hash))
+      : []
   return {
     ...rest,
-    ...(cursor === base.cursor && receivedHashes?.length
-      ? { receivedHashes }
-      : {}),
+    ...(stillReceived.length > 0 ? { receivedHashes: stillReceived } : {}),
     cursor,
     lastSyncAt: !requiredFailed && !pageHasMore ? now : base.lastSyncAt,
     serverHashes: [...serverHashes].sort(),
@@ -683,8 +707,19 @@ function applyEffectState(
     }
   }
 
+  // An applied tombstone ends the in-flight record for that hash: a copy that
+  // appears afterwards is the user's own re-import, not the server's.
+  const applied = new Set(
+    result.appliedTombstones.map((tombstone) => tombstone.contentHash)
+  )
+  const { receivedHashes, ...rest } = base
+  const stillReceived = (receivedHashes ?? []).filter(
+    (hash) => !applied.has(hash)
+  )
+
   return {
-    ...base,
+    ...rest,
+    ...(stillReceived.length > 0 ? { receivedHashes: stillReceived } : {}),
     serverHashes: [...serverHashes].sort(),
     appliedTombstones: tombstonesWithinBoundary(
       Object.fromEntries(appliedTombstones),
@@ -743,6 +778,42 @@ export function createActivitySyncExecutor(
     ) => {
       if (changes.length === 0) return
       throwIfSyncAborted(signal)
+      // Record where this geometry comes from before it is stored. A replay
+      // finds these activities locally, and a local copy with a tombstone
+      // otherwise reads as a deliberate re-import and is uploaded back,
+      // undoing a deletion made on another device. The record goes first
+      // because the two stores cannot share a transaction here: if the page
+      // dies in between, a recorded hash with no local copy is inert (the
+      // replay simply downloads it), while a stored copy with no record is
+      // exactly that resurrection.
+      const received = new Set(state.receivedHashes ?? [])
+      const known = new Set(state.serverHashes)
+      for (const change of changes) {
+        const hash =
+          change.type === "upsert" ? change.activity.contentHash : undefined
+        if (!hash) continue
+        received.add(hash)
+        known.add(hash)
+      }
+      if (received.size !== (state.receivedHashes?.length ?? 0)) {
+        const recorded: SyncState = {
+          ...state,
+          serverHashes: [...known].sort(),
+          receivedHashes: [...received].sort(),
+        }
+        const saved = await options.repository.commitStateAndOutbox({
+          state: recorded,
+          complete: [],
+        })
+        if (!saved) {
+          throw new Error(
+            "The sync lease changed before a downloaded batch was recorded."
+          )
+        }
+        state = recorded
+        throwIfSyncAborted(signal)
+      }
+
       await options.library.initialize()
       throwIfSyncAborted(signal)
       const commit = await options.library.dispatch({
@@ -753,39 +824,25 @@ export function createActivitySyncExecutor(
       downloadedCount += commit.change.added.length
       updatedCount += commit.change.updated.length
       addedActivities.push(...commit.change.added)
-      deletedIds.push(...commit.change.removed.map((activity) => activity.id))
+      const removedIds = commit.change.removed.map((activity) => activity.id)
+      deletedIds.push(...removedIds)
+      // Tell the caller now: if the run fails later, this change is already
+      // durable and its result will never be returned.
+      if (commit.change.added.length > 0 || removedIds.length > 0) {
+        options.onLibraryChange?.({
+          downloadedCount: commit.change.added.length,
+          deletedIds: removedIds,
+        })
+      }
 
-      // Record where this geometry came from before anything else can
-      // interrupt the page. A replay finds these activities locally, and a
-      // local copy with a tombstone otherwise reads as a deliberate re-import
-      // and is uploaded back, undoing a deletion made on another device.
-      const received = new Set(state.receivedHashes ?? [])
-      const known = new Set(state.serverHashes)
-      for (const change of changes) {
-        const hash =
-          change.type === "upsert" ? change.activity.contentHash : undefined
-        if (!hash) continue
-        received.add(hash)
-        known.add(hash)
-      }
-      const batchState: SyncState = {
-        ...state,
-        serverHashes: [...known].sort(),
-        ...(received.size > 0 ? { receivedHashes: [...received].sort() } : {}),
-      }
-      if (
-        completions.length === 0 &&
-        received.size === (state.receivedHashes?.length ?? 0)
-      ) {
-        return
-      }
+      if (completions.length === 0) return
       // The batch's outbox rows are finished the moment its geometry is
       // stored. Leaving them for the end of the page would strand them if the
       // page is interrupted: the commit above moved the library revision,
       // which is part of every effect key, so a replay enqueues new rows and
       // never revisits these. The cursor itself is unchanged here.
       const committed = await options.repository.commitStateAndOutbox({
-        state: batchState,
+        state,
         complete: completions,
       })
       if (!committed) {
@@ -793,7 +850,6 @@ export function createActivitySyncExecutor(
           "The sync lease changed before a downloaded batch was committed."
         )
       }
-      state = batchState
     }
 
     const localResult = await executeLocalOutbox()
@@ -955,6 +1011,8 @@ export function createActivitySyncExecutor(
     // This plan was rebuilt from the same manifest cursor, so it already
     // carries everything those rows stood for. Device-originated effects
     // (`source: "local"`) are not derived from a plan and are never retired.
+    // Retired rows are deleted, not completed: a later plan can produce the
+    // same key again, and a completed row would make it look already done.
     const planned = new Set([...items.values()].map((item) => item.id))
     const stale = [...existing.values()]
       .filter(

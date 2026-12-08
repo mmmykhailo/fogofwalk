@@ -587,9 +587,12 @@ export function planActivitySync(input: SyncPlannerInput): SyncPlan {
       // This copy arrived from the server earlier in an interrupted page and
       // was deleted remotely before the page could be replayed. It is not a
       // local re-import, so the deletion applies; without this branch both
-      // paths below would upload it back and undo the deletion.
+      // paths below would upload it back and undo the deletion. Only a
+      // tombstone this device has not applied yet qualifies: once it has, a
+      // copy with this hash is the user's re-import and falls through.
       if (
         local &&
+        isFresh &&
         receivedHashes.has(contentHash) &&
         !ignoredHashes.has(contentHash)
       ) {

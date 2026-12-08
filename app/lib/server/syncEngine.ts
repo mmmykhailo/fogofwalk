@@ -570,6 +570,20 @@ async function runActivitySync(
   if (!syncTransport) return
   throwIfSyncAborted(signal)
   setStatus({ phase: "syncing", done: 0, total: 0 })
+  // Downloads are stored in batches before the run ends. Whatever was stored
+  // must reach the route even when the run then fails or is cancelled; the
+  // next run sees those activities as local and reports nothing for them.
+  const stored: SyncChanges = {
+    downloadedCount: 0,
+    updatedCount: 0,
+    deletedIds: [],
+  }
+  const publishStored = (updatedCount = 0) => {
+    if (stored.downloadedCount === 0 && stored.deletedIds.length === 0) return
+    onChanged?.({ ...stored, updatedCount, deletedIds: [...stored.deletedIds] })
+    stored.downloadedCount = 0
+    stored.deletedIds = []
+  }
   const result = await createActivitySyncExecutor({
     repository,
     library: activityLibrary,
@@ -586,20 +600,24 @@ async function runActivitySync(
         result: "progress",
       })
     },
-  }).run()
-  throwIfSyncAborted(signal)
+    onLibraryChange: (change) => {
+      stored.downloadedCount += change.downloadedCount
+      stored.deletedIds.push(...change.deletedIds)
+    },
+  })
+    .run()
+    .catch((error: unknown) => {
+      publishStored()
+      throw error
+    })
 
   // Metadata-only manifest echoes already reach every live projection through
   // ActivityLibrary. Notify the route only for membership changes that it
   // must reconcile locally; otherwise Home would revalidate its bootstrap
-  // loader for a change that cannot affect map geometry.
-  if (result.downloadedCount > 0 || result.deletedIds.length > 0) {
-    onChanged?.({
-      downloadedCount: result.downloadedCount,
-      updatedCount: result.updatedCount,
-      deletedIds: result.deletedIds,
-    })
-  }
+  // loader for a change that cannot affect map geometry. This comes before
+  // the cancellation check: the changes are in the library either way.
+  publishStored(result.updatedCount)
+  throwIfSyncAborted(signal)
 
   if (result.failures.length > 0) {
     const permanent = result.failures.find((failure) => !failure.retryable)

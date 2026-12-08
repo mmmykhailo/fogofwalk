@@ -334,8 +334,6 @@ describe("activity sync planner", () => {
           cursor,
           serverHashes: [HASH_A],
           receivedHashes: [HASH_A],
-          // Even a tombstone this device has already seen.
-          ...(cursor > 0 ? { appliedTombstones: { [HASH_A]: 11 } } : {}),
         }),
         window({
           since: cursor,
@@ -353,6 +351,31 @@ describe("activity sync planner", () => {
         },
       ])
       expect(result.nextState.serverHashes).toEqual([])
+    }
+  })
+
+  test("a re-import after that tombstone was applied is kept, even while the cursor is held", () => {
+    // The tombstone is on record as applied, so a copy with this hash is the
+    // user's own re-import. A stale in-flight record must not delete it on
+    // every sync until the cursor happens to move.
+    for (const cursor of [0, 10]) {
+      const result = plan(
+        [local(HASH_A, { id: "reimported" })],
+        state({
+          cursor,
+          receivedHashes: [HASH_A],
+          appliedTombstones: { [HASH_A]: 11 },
+        }),
+        window({
+          since: cursor,
+          cursor: 11,
+          deletions: [tombstone(HASH_A, 11)],
+        })
+      )
+
+      expect(result.intents).toMatchObject([
+        { type: "upload", reason: "resurrect", requiresCursor: false },
+      ])
     }
   })
 

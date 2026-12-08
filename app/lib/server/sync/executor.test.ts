@@ -884,8 +884,182 @@ describe("ActivitySyncExecutor batched downloads", () => {
     const byId = new Map(
       (await repository.loadOutbox()).map((item) => [item.id, item])
     )
-    expect(byId.get(stalePlanned.id)?.status).toBe("complete")
+    // Removed, not completed: the effect never ran.
+    expect(byId.has(stalePlanned.id)).toBe(false)
     expect(byId.get(localDelete.id)?.status).toBe("pending")
+  })
+
+  test("runs an effect again when its retired key is planned a second time", async () => {
+    const local = activity("local-a", "9".repeat(64))
+    const library = createActivityLibrary(
+      createMemoryActivityLibraryRepository([local])
+    )
+    const repository = createMemorySyncRepository({})
+    const page = () =>
+      new Map<number, ManifestPage>([
+        [0, { activities: [], deletions: [], cursor: 0, hasMore: false }],
+      ])
+    const uploads: string[] = []
+    let failUpload = true
+    const run = (excludedLocalHashes: readonly string[]) =>
+      createActivitySyncExecutor({
+        repository,
+        library,
+        transport: transportFor(page(), {
+          upload: async (value) => {
+            if (failUpload) throw new Error("temporary network failure")
+            uploads.push(value.contentHash ?? "")
+          },
+        }),
+        excludedLocalHashes,
+        owner: "test-executor",
+        random: () => 0,
+        now: () => Date.now() + runs++ * 60 * 60_000,
+      })
+        .run()
+        .catch(() => undefined)
+    let runs = 0
+
+    // The upload fails and waits for a retry ...
+    await run([])
+    // ... the activity is excluded for one run, which retires the waiting row ...
+    await run([local.contentHash!])
+    // ... and is planned again under the very same key.
+    failUpload = false
+    const last = await run([])
+
+    expect(uploads).toEqual([local.contentHash!])
+    expect(last?.state.serverHashes).toEqual([local.contentHash!])
+  })
+
+  test("reports stored batches while the page is still running", async () => {
+    const library = createActivityLibrary(
+      createMemoryActivityLibraryRepository([])
+    )
+    const repository = createMemorySyncRepository({})
+    const controller = new AbortController()
+    const reported: number[] = []
+
+    await createActivitySyncExecutor({
+      repository,
+      library,
+      transport: transportFor(onePage(), {
+        download: async (contentHash) => {
+          if (contentHash === HASHES[3]) {
+            controller.abort()
+            throw controller.signal.reason
+          }
+          return payload()
+        },
+      }),
+      owner: "test-executor",
+      random: () => 0,
+      signal: controller.signal,
+      downloadCommitActivities: 2,
+      onLibraryChange: (change) => reported.push(change.downloadedCount),
+    })
+      .run()
+      .catch(() => undefined)
+
+    // The run never returned a result, but the caller knows what is stored.
+    expect(reported).toEqual([2])
+    expect(library.getSnapshot().activities).toHaveLength(2)
+  })
+
+  test("records a batch as the server's before storing it", async () => {
+    const base = createMemoryActivityLibraryRepository([])
+    const library = createActivityLibrary(base)
+    const repository = createMemorySyncRepository({})
+    const recordedAtCommit: (readonly string[] | undefined)[] = []
+    const commit = base.commit.bind(base)
+    base.commit = async (...args) => {
+      recordedAtCommit.push((await repository.loadState())?.receivedHashes)
+      return commit(...args)
+    }
+
+    await createActivitySyncExecutor({
+      repository,
+      library,
+      transport: transportFor(onePage()),
+      owner: "test-executor",
+      random: () => 0,
+      downloadCommitActivities: 2,
+    }).run()
+
+    // Whenever geometry reaches storage, its origin is already on record, so
+    // a page killed between the two writes cannot leave an unmarked copy.
+    expect(recordedAtCommit).toEqual([
+      HASHES.slice(0, 2),
+      HASHES.slice(0, 4),
+      HASHES,
+    ])
+  })
+
+  test("keeps a re-import made after the tombstone was applied while the cursor is held", async () => {
+    const library = createActivityLibrary(
+      createMemoryActivityLibraryRepository([])
+    )
+    const repository = createMemorySyncRepository({})
+    const [first, second] = [HASHES[0]!, HASHES[1]!]
+    const manifest = (deletions: ManifestPage["deletions"]) =>
+      new Map<number, ManifestPage>([
+        [
+          0,
+          {
+            activities: deletions.length
+              ? [meta(second)]
+              : [meta(first), meta(second)],
+            deletions,
+            cursor: 9,
+            hasMore: false,
+          },
+        ],
+      ])
+    const uploads: string[] = []
+    let runs = 0
+    const run = (pages: Map<number, ManifestPage>) =>
+      createActivitySyncExecutor({
+        repository,
+        library,
+        transport: transportFor(pages, {
+          // The second body never arrives, so the cursor stays at zero.
+          download: async (contentHash) => {
+            if (contentHash === second) throw new Error("body unavailable")
+            return payload()
+          },
+          upload: async (value) => {
+            uploads.push(value.contentHash ?? "")
+          },
+        }),
+        owner: "test-executor",
+        random: () => 0,
+        now: () => Date.now() + runs++ * 60 * 60_000,
+        downloadCommitActivities: 1,
+      }).run()
+
+    await run(manifest([]))
+    expect((await repository.loadState())?.receivedHashes).toEqual([first])
+
+    // Deleted on another device: the tombstone is applied here.
+    const tombstoned = manifest([{ contentHash: first, deletedAt: 8 }])
+    const afterDelete = await run(tombstoned)
+    expect(afterDelete.state.cursor).toBe(0)
+    expect(library.getSnapshot().activities).toHaveLength(0)
+    expect(afterDelete.state.receivedHashes).toBeUndefined()
+
+    // The user imports the same file again; later syncs must leave it alone.
+    await library.dispatch({
+      type: "import",
+      operationId: "reimport",
+      activities: [activity("reimported", first)],
+    })
+    await run(tombstoned)
+    await run(tombstoned)
+
+    expect(
+      library.getSnapshot().activities.map(({ contentHash }) => contentHash)
+    ).toEqual([first])
+    expect(uploads).toContain(first)
   })
 
   test("does not advance the cursor when a batch cannot be stored", async () => {

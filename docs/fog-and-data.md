@@ -266,17 +266,29 @@ these properties when touching imports, workers, or map rendering:
   local. Because a stored batch moves the library revision, which is part of
   every planned effect key, the replay enqueues the remaining effects under
   new keys; `enqueueEffects` therefore retires the older run's unfinished
-  planned rows (`retireOutbox`), never device-originated ones, so the outbox
+  planned rows (`retireOutbox` deletes them), never device-originated ones, so the outbox
   does not report pending work forever. A batch that cannot be stored aborts
   the run; it must never be recorded as one failed effect, or the cursor
   could advance past activities that were not saved.
-- **A stored batch is recorded as the server's.** With each batch the
-  executor also writes the downloaded hashes to `SyncState.receivedHashes`
+- **A stored batch is recorded as the server's.** Before each batch reaches
+  the library, the executor writes its hashes to `SyncState.receivedHashes`
   (and `serverHashes`). On a replay those activities are local, and the
   planner treats a local copy with a tombstone as a deliberate re-import to
   upload back; `serverHashes` cannot prevent that because a cursor-zero walk
   ignores it. A hash in `receivedHashes` makes the planner apply the
-  tombstone instead. The list is dropped when the cursor advances.
+  tombstone instead. The record is written first because the two stores do
+  not share a transaction: a recorded hash with no local copy is inert, a
+  stored copy with no record is the resurrection. It covers only a tombstone
+  this device has not applied yet, and a hash leaves it when its tombstone
+  is applied or the cursor advances, so a later re-import of the same file
+  is uploaded, not deleted again.
+- **Retired outbox rows are deleted.** They never ran. A completed row would
+  satisfy a later plan that produces the same key and the effect would be
+  skipped while its hash is recorded as server-known.
+- **Stored batches are reported as they land.** The executor calls
+  `onLibraryChange` after each library commit and `runActivitySync` forwards
+  the total to the route's change handler even when the run then fails or is
+  cancelled; the next run sees those activities as local and reports none.
 - `saveUniqueDistances` intentionally stays one atomic transaction: chunking it
   would break its coverage-revision check.
 
