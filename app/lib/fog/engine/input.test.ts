@@ -102,7 +102,7 @@ describe("fog input sanitizer", () => {
     expect(result.warnings).toEqual([])
   })
 
-  test("drops invalid points by splitting, without connecting the remaining pieces", () => {
+  test("splits at invalid points without connecting the remaining pieces", () => {
     const result = sanitizeFogInput(
       geometry([
         [
@@ -115,16 +115,47 @@ describe("fog input sanitizer", () => {
     )
 
     expect(result.rejected).toBe(false)
+    // The lone fix before the bad point is still a visited location.
     expect(result.paths).toEqual([
+      [[14, 50]],
       [
         [14.01, 50],
         [14.02, 50],
       ],
     ])
-    expect(result.warnings.map(({ code }) => code)).toContain(
-      "dropped_invalid_point"
+    expect(result.warnings.map(({ code }) => code)).toEqual([
+      "dropped_invalid_point",
+    ])
+  })
+
+  test("keeps a stationary run as a one-point path instead of dropping it", () => {
+    const result = sanitizeFogInput(
+      geometry(
+        [
+          [
+            [14, 50],
+            [14.000001, 50],
+            [14, 50.000001],
+          ],
+          [
+            [14.01, 50],
+            [14.02, 50],
+          ],
+        ],
+        [
+          [1_000, 2_000, 3_000],
+          [4_000, 5_000],
+        ]
+      )
     )
-    expect(result.warnings.map(({ code }) => code)).toContain("dropped_path")
+
+    expect(result.rejected).toBe(false)
+    expect(result.paths[0]).toEqual([[14, 50]])
+    expect(result.pathTimestamps?.[0]).toEqual([1_000])
+    expect(result.paths).toHaveLength(2)
+    // Nothing was lost, so the run must not be reported as reduced coverage:
+    // that would make every snapshot partial and never cacheable.
+    expect(result.warningCounts.dropped_path).toBeUndefined()
   })
 
   test("coalesces exact and near duplicates while retaining the first timestamp", () => {
@@ -304,7 +335,7 @@ describe("fog input sanitizer", () => {
   })
 
   test("rejects unusable geometry and misaligned timestamps", () => {
-    expect(sanitizeFogInput(geometry([[[14, 50]]]))).toMatchObject({
+    expect(sanitizeFogInput(geometry([[[Number.NaN, 50]]]))).toMatchObject({
       rejected: true,
       reason: "no_usable_paths",
     })

@@ -217,6 +217,34 @@ these properties when touching imports, workers, or map rendering:
   Map layers built from this source (lines and their hit layer) see the
   simplified lines; stats, photo matching, persistence, and the fog engine
   still use full geometry.
+- **One shared library copy.** `ActivityLibrary` snapshots, their listeners,
+  returned commits, and `mapStore.activities` all reference the same frozen
+  activity records; `shareSnapshot()` and `immutableSnapshot()` freeze without
+  copying, and `applyLibraryCommand()` reuses untouched records across
+  commits. Only command input is detached. Do not reintroduce
+  `structuredClone` of a snapshot, a change, or the map projection: on a few
+  hundred routes each copy costs seconds of main-thread time and hundreds of
+  megabytes, and sync used to make one per uploaded activity. Change a record
+  by replacing it with a spread copy, never in place.
+- **Unique distance is not redone on every start.** The projection asks
+  `areUniqueDistancesCurrent()` first and skips compute and save when the
+  stored marker matches the coverage revision and activity ids. When it does
+  run, it passes `changedActivityIds` so `saveUniqueDistances` rewrites only
+  records whose value moved, not every activity with its geometry.
+- **Stationary fixes keep the fog cacheable.** A lone fix, or a run coalesced
+  to one point, is emitted by the sanitizer as a one-point path and buffered
+  as a disc. Dropping it counted as reduced coverage, which made every
+  snapshot of an ordinary library `partial`, never cached, and rebuilt from
+  scratch on each launch.
+- **Sync downloads are committed in batches.** A manifest page holds up to
+  `SYNC_PAGE_SIZE` activities. The executor hands downloaded geometry to the
+  library every `DEFAULT_DOWNLOAD_COMMIT_ACTIVITIES` activities or
+  `DEFAULT_DOWNLOAD_COMMIT_POINTS` points instead of keeping the whole page in
+  memory for one final commit. The cursor and outbox completions still move
+  only at the end of the page, so an interrupted page is replayed and finds
+  the stored activities already local. A batch that cannot be stored aborts
+  the run; it must never be recorded as one failed effect, or the cursor
+  could advance past activities that were not saved.
 - `saveUniqueDistances` intentionally stays one atomic transaction: chunking it
   would break its coverage-revision check.
 

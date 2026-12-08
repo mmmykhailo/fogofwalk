@@ -1,6 +1,8 @@
 import type { ParsedActivity } from "~/types/activities"
 import type { LibrarySnapshot } from "~/lib/activities/libraryEvents"
 import {
+  areUniqueDistancesCurrent,
+  loadUniqueDistanceState,
   saveUniqueDistances,
   type SaveUniqueDistancesOptions,
   type UniqueDistanceSaveResult,
@@ -37,6 +39,15 @@ export interface UniqueDistanceProjectionDependencies {
     activities: ParsedActivity[],
     options: SaveUniqueDistancesOptions
   ) => Promise<UniqueDistanceSaveResult>
+  /**
+   * Whether durable values already match this exact library coverage. When
+   * they do the projection is skipped: recomputing and rewriting every stored
+   * activity on each app start is a large, pointless allocation burst.
+   */
+  isCurrent?: (
+    activities: ParsedActivity[],
+    coverageRevision: number
+  ) => Promise<boolean>
 }
 
 type StatusListener = (status: UniqueDistanceProjectionStatus) => void
@@ -106,6 +117,16 @@ export function createUniqueDistanceProjection(
     dependencies.save ??
     ((activities: ParsedActivity[], options: SaveUniqueDistancesOptions) =>
       saveUniqueDistances(activities, options))
+  const isCurrent =
+    dependencies.isCurrent ??
+    (dependencies.compute || dependencies.save
+      ? async () => false
+      : async (activities: ParsedActivity[], coverageRevision: number) =>
+          areUniqueDistancesCurrent(
+            activities,
+            await loadUniqueDistanceState(),
+            coverageRevision
+          ))
   const listeners = new Set<StatusListener>()
   let pending: LibrarySnapshot | null = null
   let running: Promise<void> | null = null
@@ -162,6 +183,27 @@ export function createUniqueDistanceProjection(
       emitStatus()
 
       try {
+        const alreadyCurrent = await isCurrent(
+          snapshot.activities as ParsedActivity[],
+          snapshot.coverageRevision
+        ).catch(() => false)
+        if (alreadyCurrent) {
+          status = {
+            ...status,
+            completedCoverageRevision: snapshot.coverageRevision,
+            error: null,
+          }
+          try {
+            events.onComplete?.({
+              coverageRevision: snapshot.coverageRevision,
+              activities: snapshot.activities as ParsedActivity[],
+            })
+          } catch {
+            // A render projection consumer cannot invalidate durable values.
+          }
+          continue
+        }
+
         const startedAt = performanceNow()
         const distances = await compute(cloneActivities(snapshot.activities))
         const finishedAt = performanceNow()
@@ -186,8 +228,18 @@ export function createUniqueDistanceProjection(
               distances.get(activity.id) ?? activity.stats.distanceKm,
           },
         }))
+        // Persist only records whose value moved. The marker still covers
+        // every activity, so an unchanged library writes no geometry at all.
+        const changedActivityIds = projected
+          .filter(
+            (activity, index) =>
+              activity.stats.uniqueDistanceKm !==
+              snapshot.activities[index]!.stats.uniqueDistanceKm
+          )
+          .map((activity) => activity.id)
         const result = await save(projected, {
           coverageRevision: snapshot.coverageRevision,
+          changedActivityIds,
         })
         if (result.status === "stale") continue
         if (result.status !== "saved") {

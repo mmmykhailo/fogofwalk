@@ -793,14 +793,17 @@ export const fogCoordinator = createFogCoordinator(
   }
 )
 
-function cloneActivities(
+/**
+ * Project the canonical activities into render order.
+ *
+ * Only the list is copied. The records are the library's frozen ones, so the
+ * map projection never holds a second copy of the geometry; every edit below
+ * replaces a record with a spread copy instead of mutating it.
+ */
+function projectActivities(
   activities: readonly ParsedActivity[]
 ): ParsedActivity[] {
-  const copy =
-    typeof structuredClone === "function"
-      ? structuredClone([...activities])
-      : JSON.parse(JSON.stringify(activities))
-  return sortActivities(copy as ParsedActivity[])
+  return sortActivities([...activities])
 }
 
 function workerPointCount(activities: readonly FogWorkerActivity[]): number {
@@ -920,7 +923,7 @@ function applyLibrarySnapshot(
     change?.domains.geometry ||
     change?.domains.membership
   ) {
-    mapStore.activities = cloneActivities(snapshot.activities)
+    mapStore.activities = projectActivities(snapshot.activities)
     retainDisplayLines(mapStore.activities)
     mapStore.uniqueDistanceProjectionRevision = null
   } else if (change?.domains.metadata) {
@@ -1017,7 +1020,7 @@ export async function initializeActivityLibrary(): Promise<ParsedActivity[]> {
   }
   const snapshot = await activityLibrary.initialize()
   applyLibrarySnapshot(snapshot)
-  return cloneActivities(snapshot.activities)
+  return mapStore.activities
 }
 
 /** Apply a canonical snapshot from another route/service to the render store. */

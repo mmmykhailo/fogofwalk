@@ -491,9 +491,12 @@ async function syncOnce(reason: string): Promise<void> {
     if (summaries.some((activity) => !activity.contentHash)) {
       await initializeActivityLibrary()
       throwIfSyncAborted(signal)
+      // Backfill mutates its input, so detach only the records that need a
+      // hash instead of deep-cloning the whole library.
       const backfillCandidates = activityLibrary
         .getSnapshot()
-        .activities.map((activity) => structuredClone(activity))
+        .activities.filter((activity) => !activity.contentHash)
+        .map((activity) => structuredClone(activity))
       const backfilled = await backfillContentHashes(backfillCandidates)
       throwIfSyncAborted(signal)
       if (backfilled.length > 0) {

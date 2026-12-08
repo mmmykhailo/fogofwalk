@@ -210,3 +210,83 @@ describe("UniqueDistanceProjection", () => {
     expect(original.stats.uniqueDistanceKm).toBe(1)
   })
 })
+
+describe("UniqueDistanceProjection durable-state reuse", () => {
+  test("skips compute and save when durable values are already current", async () => {
+    let computed = 0
+    let saved = 0
+    const completed: number[] = []
+    const projection = createUniqueDistanceProjection(
+      {
+        compute: async () => {
+          computed++
+          return new Map()
+        },
+        save: async (_, options) => {
+          saved++
+          return {
+            status: "saved",
+            coverageRevision: options.coverageRevision!,
+          }
+        },
+        isCurrent: async (_, coverageRevision) => coverageRevision === 7,
+      },
+      { onComplete: ({ coverageRevision }) => completed.push(coverageRevision) }
+    )
+
+    projection.schedule(snapshot(7, [activity("one"), activity("two")]))
+    await projection.waitForIdle()
+
+    expect(computed).toBe(0)
+    expect(saved).toBe(0)
+    expect(completed).toEqual([7])
+    expect(projection.getStatus()).toMatchObject({
+      state: "idle",
+      completedCoverageRevision: 7,
+    })
+
+    // A different coverage revision is not covered by the stored marker.
+    projection.schedule(snapshot(8, [activity("one"), activity("two")]))
+    await projection.waitForIdle()
+    expect(computed).toBe(1)
+    expect(saved).toBe(1)
+  })
+
+  test("asks storage to rewrite only activities whose value changed", async () => {
+    const changed: (readonly string[] | undefined)[] = []
+    const projection = createUniqueDistanceProjection({
+      // activity() starts every record at uniqueDistanceKm 1.
+      compute: async () =>
+        new Map([
+          ["same", 1],
+          ["moved", 0.25],
+        ]),
+      save: async (_, options) => {
+        changed.push(options.changedActivityIds)
+        return { status: "saved", coverageRevision: options.coverageRevision! }
+      },
+    })
+
+    projection.schedule(snapshot(1, [activity("same"), activity("moved")]))
+    await projection.waitForIdle()
+
+    expect(changed).toEqual([["moved"]])
+  })
+
+  test("shares geometry with the snapshot instead of copying it", async () => {
+    const source = activity("one")
+    let seen: ParsedActivity[] = []
+    const projection = createUniqueDistanceProjection({
+      compute: async () => new Map([["one", 0.5]]),
+      save: async (activities, options) => {
+        seen = activities
+        return { status: "saved", coverageRevision: options.coverageRevision! }
+      },
+    })
+
+    projection.schedule(snapshot(1, [source]))
+    await projection.waitForIdle()
+
+    expect(seen[0]?.coordinates).toBe(source.coordinates)
+  })
+})

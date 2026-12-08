@@ -38,6 +38,13 @@ import { isSyncCancellationError, throwIfSyncAborted } from "./cancellation"
 
 const DEFAULT_LEASE_MS = 60_000
 const DEFAULT_MAX_PAGES = 10_000
+// A manifest page can list hundreds of activities. Downloaded geometry is
+// committed to the library in bounded batches instead of being held until the
+// whole page has arrived: holding a few hundred 1 Hz routes and then writing
+// them in one transaction gets the page killed on iOS, and because nothing was
+// durable yet the next launch downloaded everything again.
+const DEFAULT_DOWNLOAD_COMMIT_ACTIVITIES = 25
+const DEFAULT_DOWNLOAD_COMMIT_POINTS = 150_000
 const MAX_RETRY_DELAY_MS = 15 * 60 * 1000
 const TOMBSTONE_MEMORY_MS = 7 * 24 * 60 * 60 * 1000
 
@@ -76,6 +83,10 @@ export interface SyncExecutorOptions {
   owner?: string
   leaseMs?: number
   maxPages?: number
+  /** Commit downloaded activities once this many are waiting. */
+  downloadCommitActivities?: number
+  /** Commit downloaded activities once they hold this many points. */
+  downloadCommitPoints?: number
   signal?: AbortSignal
   onProgress?: (progress: SyncExecutorProgress) => void
 }
@@ -184,6 +195,13 @@ interface ExecutedPage {
   removedServerHashes: string[]
   metadataPatches: ActivityMetadataPatch[]
   failures: SyncEffectFailure[]
+}
+
+/** Persists remote changes that are ready before the page has finished. */
+type RemoteChangeFlush = (changes: RemoteChange[]) => Promise<void>
+
+function remoteChangePointCount(change: RemoteChange): number {
+  return change.type === "upsert" ? change.activity.coordinates.length : 0
 }
 
 interface EffectExecution {
@@ -663,6 +681,14 @@ export function createActivitySyncExecutor(
   const owner = options.owner ?? `sync-executor:${createUuid()}`
   const leaseMs = options.leaseMs ?? DEFAULT_LEASE_MS
   const maxPages = options.maxPages ?? DEFAULT_MAX_PAGES
+  const downloadCommitActivities = Math.max(
+    1,
+    options.downloadCommitActivities ?? DEFAULT_DOWNLOAD_COMMIT_ACTIVITIES
+  )
+  const downloadCommitPoints = Math.max(
+    1,
+    options.downloadCommitPoints ?? DEFAULT_DOWNLOAD_COMMIT_POINTS
+  )
   const onProgress = options.onProgress
   const signal = options.signal
   const excludedLocalHashes = new Set(options.excludedLocalHashes ?? [])
@@ -683,6 +709,25 @@ export function createActivitySyncExecutor(
     const addedActivities: ParsedActivity[] = []
     const deletedIds: string[] = []
     const failures: SyncEffectFailure[] = []
+
+    // Remote geometry becomes durable as soon as a batch is ready. The cursor
+    // and outbox completions still wait for the end of the page, so a crash
+    // mid-page replays the manifest and finds these activities already local.
+    const commitRemoteChanges: RemoteChangeFlush = async (changes) => {
+      if (changes.length === 0) return
+      throwIfSyncAborted(signal)
+      await options.library.initialize()
+      throwIfSyncAborted(signal)
+      const commit = await options.library.dispatch({
+        type: "applyRemote",
+        operationId: createUuid(),
+        changes,
+      })
+      downloadedCount += commit.change.added.length
+      updatedCount += commit.change.updated.length
+      addedActivities.push(...commit.change.added)
+      deletedIds.push(...commit.change.removed.map((activity) => activity.id))
+    }
 
     const localResult = await executeLocalOutbox()
     throwIfSyncAborted(signal)
@@ -732,7 +777,8 @@ export function createActivitySyncExecutor(
 
       const pageResult = await executePage(
         plan,
-        new Set(localResult.addedServerHashes)
+        new Set(localResult.addedServerHashes),
+        commitRemoteChanges
       )
       throwIfSyncAborted(signal)
       const required = requiredIntentIds(plan)
@@ -740,21 +786,9 @@ export function createActivitySyncExecutor(
         (intentId) => !pageResult.completedIntentIds.has(intentId)
       )
 
-      if (pageResult.changes.length > 0) {
-        throwIfSyncAborted(signal)
-        await options.library.initialize()
-        throwIfSyncAborted(signal)
-        const commit = await options.library.dispatch({
-          type: "applyRemote",
-          operationId: createUuid(),
-          changes: pageResult.changes,
-        })
-        throwIfSyncAborted(signal)
-        downloadedCount += commit.change.added.length
-        updatedCount += commit.change.updated.length
-        addedActivities.push(...commit.change.added)
-        deletedIds.push(...commit.change.removed.map((activity) => activity.id))
-      }
+      // Whatever the batches above did not already persist.
+      await commitRemoteChanges(pageResult.changes)
+      throwIfSyncAborted(signal)
       if (pageResult.metadataPatches.length > 0) {
         throwIfSyncAborted(signal)
         const commit = await options.library.dispatchMetadata({
@@ -850,7 +884,8 @@ export function createActivitySyncExecutor(
 
   async function executePage(
     plan: SyncPlan,
-    alreadyUploaded: ReadonlySet<string> = new Set()
+    alreadyUploaded: ReadonlySet<string> = new Set(),
+    flushChanges?: RemoteChangeFlush
   ): Promise<ExecutedPage> {
     throwIfSyncAborted(signal)
     if (plan.intents.some((intent) => intent.type === "upload")) {
@@ -881,7 +916,7 @@ export function createActivitySyncExecutor(
         })
       }
     }
-    return executeEffects(work, completedWithoutWork)
+    return executeEffects(work, completedWithoutWork, flushChanges)
   }
 
   async function executeLocalOutbox(): Promise<ExecutedPage> {
@@ -917,12 +952,14 @@ export function createActivitySyncExecutor(
 
   async function executeEffects(
     work: readonly EffectWork[],
-    completedWithoutWork: readonly string[] = []
+    completedWithoutWork: readonly string[] = [],
+    flushChanges?: RemoteChangeFlush
   ): Promise<ExecutedPage> {
     throwIfSyncAborted(signal)
     const completedIntentIds = new Set(completedWithoutWork)
     const completions: { id: string; leaseId: string }[] = []
-    const changes: RemoteChange[] = []
+    let changes: RemoteChange[] = []
+    let pendingChangePoints = 0
     const appliedTombstones: { contentHash: string; deletedAt: number }[] = []
     const addedServerHashes: string[] = []
     const removedServerHashes: string[] = []
@@ -1000,7 +1037,10 @@ export function createActivitySyncExecutor(
       try {
         const result = await executeEffect(claimed)
         throwIfSyncAborted(signal)
-        if (result.change) changes.push(result.change)
+        if (result.change) {
+          changes.push(result.change)
+          pendingChangePoints += remoteChangePointCount(result.change)
+        }
         if (result.metadataPatch) metadataPatches.push(result.metadataPatch)
         if (result.appliedTombstone)
           appliedTombstones.push(result.appliedTombstone)
@@ -1038,6 +1078,24 @@ export function createActivitySyncExecutor(
           failedAt: now(),
         })
         failures.push(failure)
+      }
+
+      // Outside the per-effect try: a failed library commit must abort the
+      // run rather than be recorded against one effect, because the batch's
+      // other intents are already counted as complete and the cursor would
+      // otherwise advance past activities that were never stored.
+      if (
+        flushChanges &&
+        (changes.length >= downloadCommitActivities ||
+          pendingChangePoints >= downloadCommitPoints)
+      ) {
+        // Hand the batch over and drop the reference so its geometry is not
+        // kept alive here for the rest of the page.
+        const batch = changes
+        changes = []
+        pendingChangePoints = 0
+        await flushChanges(batch)
+        throwIfSyncAborted(signal)
       }
     }
 

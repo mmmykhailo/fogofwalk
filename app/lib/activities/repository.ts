@@ -82,20 +82,32 @@ function clone<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T
 }
 
+/**
+ * Freeze repository-owned records into a snapshot without copying them.
+ *
+ * Callers pass records nobody else can mutate: fresh IndexedDB results, records
+ * already frozen by an earlier snapshot, or detached copies of command input.
+ * Geometry is therefore shared between consecutive snapshots instead of being
+ * deep-cloned on every load and commit.
+ */
 function immutableSnapshot(
   revision: LibraryRevision,
   coverageRevision: LibraryRevision,
   activities: ParsedActivity[]
 ): LibrarySnapshot {
-  // Clone before freezing so callers cannot mutate repository-owned records.
-  const records = clone(activities)
   return {
     revision,
     coverageRevision,
     activities: Object.freeze(
-      records.map((activity) => Object.freeze(activity))
+      activities.map((activity) =>
+        Object.isFrozen(activity) ? activity : Object.freeze(activity)
+      )
     ),
   }
+}
+
+function freezeRecord(activity: ParsedActivity): ParsedActivity {
+  return Object.isFrozen(activity) ? activity : Object.freeze(activity)
 }
 
 function findByHash(activities: ParsedActivity[], contentHash: string) {
@@ -289,7 +301,7 @@ function applyRemote(
       }
       if (!sameActivity(current, merged)) {
         activities[index] = merged
-        updated.push(clone(merged))
+        updated.push(merged)
         if (
           current.contentHash &&
           incoming.contentHash &&
@@ -308,7 +320,7 @@ function applyRemote(
       continue
     }
     activities.push(incoming)
-    added.push(clone(incoming))
+    added.push(incoming)
     domains.membership = true
     domains.geometry = true
   }
@@ -420,7 +432,7 @@ function applyMetadata(
     }
     if (!next) continue
     activities[index] = next
-    updated.push(clone(next))
+    updated.push(next)
   }
 }
 
@@ -474,7 +486,9 @@ export function applyLibraryCommand(
   current: LibrarySnapshot,
   command: LibraryCommand
 ): LibraryCommit {
-  const activities = clone([...current.activities])
+  // Existing records are frozen and only ever replaced, never edited, so the
+  // working list shares them with `current` instead of cloning the library.
+  const activities = [...current.activities]
   const added: ParsedActivity[] = []
   const updated: ParsedActivity[] = []
   const removed: ParsedActivity[] = []
@@ -548,9 +562,11 @@ export function applyLibraryCommand(
     operationId: command.operationId,
     fromRevision: current.revision,
     revision,
-    added: clone(added),
-    updated: clone(updated),
-    removed: clone(removed),
+    // These are the snapshot's own frozen records (or, for removals, records
+    // that just left it); sharing them keeps a large import to one copy.
+    added: added.map(freezeRecord),
+    updated: updated.map(freezeRecord),
+    removed: removed.map(freezeRecord),
     duplicates: clone(duplicates),
     domains,
   }
@@ -999,7 +1015,8 @@ export function createMemoryActivityLibraryRepository(
   activities: ParsedActivity[] = [],
   revision = 0
 ): MemoryActivityLibraryRepository {
-  let state = immutableSnapshot(revision, revision, activities)
+  // Seed records belong to the caller, so detach them before freezing.
+  let state = immutableSnapshot(revision, revision, clone(activities))
   let failure: unknown = null
   const outbox = new Map<string, SyncOutboxItem>()
 

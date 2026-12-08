@@ -62,6 +62,12 @@ export interface SaveUniqueDistancesOptions {
   coverageRevision?: number
   /** Compatibility cleanup for callers that still pass a deleted id. */
   deletedActivityId?: string
+  /**
+   * When given, only these activities are rewritten. The saved marker still
+   * lists every activity passed in, so unchanged records keep their geometry
+   * untouched on disk.
+   */
+  changedActivityIds?: readonly string[]
 }
 
 const UNIQUE_DISTANCE_VERSION = 3
@@ -701,7 +707,13 @@ export async function saveUniqueDistances(
     if (options.deletedActivityId) {
       activityStore.delete(options.deletedActivityId)
     }
-    for (const activity of activities) activityStore.put(activity)
+    const changedIds = options.changedActivityIds
+      ? new Set(options.changedActivityIds)
+      : null
+    for (const activity of activities) {
+      if (!changedIds || changedIds.has(activity.id))
+        activityStore.put(activity)
+    }
     const revision = options.coverageRevision ?? actualCoverageRevision ?? 0
     tx.objectStore("prefs").put({
       key: "uniqueDistanceState",

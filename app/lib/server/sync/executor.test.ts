@@ -614,3 +614,158 @@ describe("ActivitySyncExecutor", () => {
     expect((await repository.loadOutbox())[0]?.lastFailure).toBeUndefined()
   })
 })
+
+describe("ActivitySyncExecutor batched downloads", () => {
+  const HASHES = ["1", "2", "3", "4", "5"].map((digit) => digit.repeat(64))
+  const onePage = () =>
+    new Map<number, ManifestPage>([
+      [
+        0,
+        {
+          activities: HASHES.map((hash) => meta(hash)),
+          deletions: [],
+          cursor: 9,
+          hasMore: false,
+        },
+      ],
+    ])
+
+  test("commits a large page to the library in bounded batches", async () => {
+    const library = createActivityLibrary(
+      createMemoryActivityLibraryRepository([])
+    )
+    const repository = createMemorySyncRepository({})
+    const batchSizes: number[] = []
+    library.subscribe((_, change) => batchSizes.push(change.added.length))
+
+    const result = await createActivitySyncExecutor({
+      repository,
+      library,
+      transport: transportFor(onePage()),
+      owner: "test-executor",
+      random: () => 0,
+      downloadCommitActivities: 2,
+    }).run()
+
+    // Never the whole page in one commit, and nothing lost at the tail.
+    expect(batchSizes).toEqual([2, 2, 1])
+    expect(result.downloadedCount).toBe(5)
+    expect(result.state.cursor).toBe(9)
+    expect(library.getSnapshot().activities).toHaveLength(5)
+    expect(
+      (await repository.loadOutbox()).every(
+        (item) => item.status === "complete"
+      )
+    ).toBe(true)
+  })
+
+  test("also commits once the waiting activities exceed the point budget", async () => {
+    const library = createActivityLibrary(
+      createMemoryActivityLibraryRepository([])
+    )
+    const batchSizes: number[] = []
+    library.subscribe((_, change) => batchSizes.push(change.added.length))
+
+    await createActivitySyncExecutor({
+      repository: createMemorySyncRepository({}),
+      library,
+      transport: transportFor(onePage()),
+      owner: "test-executor",
+      random: () => 0,
+      // payload() has two points, so every activity fills the budget alone.
+      downloadCommitPoints: 2,
+    }).run()
+
+    expect(batchSizes).toEqual([1, 1, 1, 1, 1])
+  })
+
+  test("keeps finished batches when the page is interrupted, then resumes without re-downloading them", async () => {
+    const library = createActivityLibrary(
+      createMemoryActivityLibraryRepository([])
+    )
+    const repository = createMemorySyncRepository({})
+    const controller = new AbortController()
+    const downloaded: string[] = []
+
+    const interrupted = await createActivitySyncExecutor({
+      repository,
+      library,
+      transport: transportFor(onePage(), {
+        download: async (contentHash) => {
+          // The page dies while the fourth body is in flight.
+          if (contentHash === HASHES[3]) {
+            controller.abort()
+            throw controller.signal.reason
+          }
+          downloaded.push(contentHash)
+          return payload()
+        },
+      }),
+      owner: "first-run",
+      random: () => 0,
+      signal: controller.signal,
+      downloadCommitActivities: 2,
+    })
+      .run()
+      .catch((value: unknown) => value)
+
+    expect(isSyncCancellationError(interrupted)).toBe(true)
+    // The first full batch is durable even though the page never finished;
+    // the cursor has not moved, so nothing can be skipped.
+    expect(
+      library
+        .getSnapshot()
+        .activities.map(({ contentHash }) => contentHash)
+        .sort()
+    ).toEqual([HASHES[0], HASHES[1]])
+    expect((await repository.loadState())?.cursor ?? 0).toBe(0)
+
+    const resumedDownloads: string[] = []
+    const resumed = await createActivitySyncExecutor({
+      repository,
+      library,
+      transport: transportFor(onePage(), {
+        download: async (contentHash) => {
+          resumedDownloads.push(contentHash)
+          return payload()
+        },
+      }),
+      owner: "second-run",
+      random: () => 0,
+      // Leases taken by the interrupted run have expired by now.
+      now: () => Date.now() + 10 * 60_000,
+      downloadCommitActivities: 2,
+    }).run()
+
+    expect(resumedDownloads.sort()).toEqual([HASHES[2], HASHES[3], HASHES[4]])
+    expect(resumed.state.cursor).toBe(9)
+    expect(library.getSnapshot().activities).toHaveLength(5)
+  })
+
+  test("does not advance the cursor when a batch cannot be stored", async () => {
+    const base = createMemoryActivityLibraryRepository([])
+    const library = createActivityLibrary(base)
+    const repository = createMemorySyncRepository({})
+    let downloads = 0
+
+    const error = await createActivitySyncExecutor({
+      repository,
+      library,
+      transport: transportFor(onePage(), {
+        download: async () => {
+          // Storage breaks just before the first batch is committed.
+          if (++downloads === 2) base.failNext(new Error("disk full"))
+          return payload()
+        },
+      }),
+      owner: "test-executor",
+      random: () => 0,
+      downloadCommitActivities: 2,
+    })
+      .run()
+      .catch((value: unknown) => value)
+
+    expect(error).toBeInstanceOf(Error)
+    expect((await repository.loadState())?.cursor ?? 0).toBe(0)
+  })
+})

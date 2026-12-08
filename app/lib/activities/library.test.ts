@@ -154,3 +154,58 @@ describe("activity library metadata broadcasts", () => {
     library.close()
   })
 })
+
+describe("activity library snapshot sharing", () => {
+  test("hands out one frozen copy of the geometry instead of cloning it", async () => {
+    const library = createActivityLibrary(
+      createMemoryActivityLibraryRepository([activity("one")])
+    )
+    const initial = await library.initialize()
+    const again = library.getSnapshot()
+
+    // Each of these used to be a deep clone of the whole library.
+    expect(again.activities[0]).toBe(initial.activities[0]!)
+    expect(Object.isFrozen(initial.activities)).toBe(true)
+    expect(Object.isFrozen(initial.activities[0])).toBe(true)
+
+    const heard: ParsedActivity[] = []
+    library.subscribe((snapshot) => heard.push(...snapshot.activities))
+    const commit = await library.dispatch({
+      type: "import",
+      operationId: "share-import",
+      activities: [activity("two")],
+    })
+
+    const stored = library.getSnapshot().activities
+    expect(stored).toHaveLength(2)
+    // The untouched record survives the commit by identity, and the listener,
+    // the returned commit, and the stored snapshot all see the same records.
+    expect(stored[0]).toBe(initial.activities[0]!)
+    expect(heard).toEqual([...stored])
+    expect(heard[1]).toBe(stored[1]!)
+    expect(commit.snapshot.activities[1]).toBe(stored[1]!)
+    expect(commit.change.added[0]).toBe(stored[1]!)
+  })
+
+  test("does not let a caller mutate committed input after the fact", async () => {
+    const seed = activity("one")
+    const incoming = activity("two")
+    const library = createActivityLibrary(
+      createMemoryActivityLibraryRepository([seed])
+    )
+    await library.initialize()
+    await library.dispatch({
+      type: "import",
+      operationId: "detach-import",
+      activities: [incoming],
+    })
+
+    seed.name = "mutated seed"
+    incoming.name = "mutated import"
+    incoming.coordinates.push([0, 0])
+
+    const names = library.getSnapshot().activities.map(({ name }) => name)
+    expect(names).toEqual(["one.gpx", "two.gpx"])
+    expect(library.getSnapshot().activities[1]?.coordinates).toHaveLength(2)
+  })
+})

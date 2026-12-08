@@ -7,10 +7,7 @@ import type {
   ParsedActivity,
 } from "~shared/activities"
 import { ACTIVITY_SIMPLIFY_TOLERANCE } from "~/constants/fog"
-import {
-  haversineMeters,
-  shortestLongitudeDeltaDegrees,
-} from "~/lib/geo"
+import { haversineMeters, shortestLongitudeDeltaDegrees } from "~/lib/geo"
 
 /**
  * These are safety limits for the geometry engine, not product import limits.
@@ -540,11 +537,13 @@ export function sanitizeFogInput(
     const flush = () => {
       if (current.length < 2) {
         if (current.length === 1) {
-          addWarning(warningCollector, {
-            code: "dropped_path",
-            message: "A path with fewer than two usable points was dropped.",
-            pathIndex,
-          })
+          // A lone fix, or a stationary run coalesced to one point, is still a
+          // visited location. Keep it as a one-point path so the buffer stage
+          // clears a disc around it; dropping it would reduce coverage and
+          // make every snapshot of such a library partial and uncacheable.
+          const only = current[0]!
+          outputPaths.push([[only.lng, only.lat]])
+          if (hasTimestamps) outputTimestamps.push([only.timestamp ?? null])
         }
         current = []
         previous = undefined
