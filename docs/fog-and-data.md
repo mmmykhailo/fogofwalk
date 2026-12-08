@@ -239,7 +239,11 @@ these properties when touching imports, workers, or map rendering:
   memory can lag storage for that field. The projection therefore compares
   against the value it last stored for a record (keyed by the record's
   `stats` object, which a storing commit always replaces), not against the
-  snapshot.
+  snapshot. For the same reason `applyLibrarySnapshot` carries the values
+  already shown into each new projection (`carryUniqueDistances`), except for
+  records the commit itself stored; otherwise every commit would put the
+  numbers back to their start-of-session values until the next projection
+  finished.
 - **Unique distance is not redone on every start.** The projection asks
   `currentUniqueDistances()` first and skips compute and save when the
   stored marker matches the coverage revision and activity ids. The marker
@@ -282,6 +286,11 @@ these properties when touching imports, workers, or map rendering:
   this device has not applied yet, and a hash leaves it when its tombstone
   is applied or the cursor advances, so a later re-import of the same file
   is uploaded, not deleted again.
+- **A batch's deletions are recorded with the batch.** The write that
+  finishes a batch also adds its tombstones to `appliedTombstones` and drops
+  their hashes from `receivedHashes` and `serverHashes`. This one goes after
+  the library commit: recorded first, a page killed in between would keep a
+  local copy whose tombstone reads as applied and upload it back.
 - **Retired outbox rows are deleted.** They never ran. A completed row would
   satisfy a later plan that produces the same key and the effect would be
   skipped while its hash is recorded as server-known.

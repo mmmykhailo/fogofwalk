@@ -835,14 +835,37 @@ export function createActivitySyncExecutor(
         })
       }
 
-      if (completions.length === 0) return
+      // A deletion in this batch has now removed the local copy. Put it on
+      // record as applied, and end the in-flight record for that hash, in the
+      // same write that finishes the batch. Left for the end of the page, an
+      // interrupted page would forget it: a file the user then imports again
+      // would meet the tombstone as new and be deleted instead of uploaded.
+      // This goes after the library commit on purpose. Recorded first, a page
+      // killed in between would hold a local copy whose tombstone reads as
+      // applied, and the replay would upload it back.
+      const applied = changes.flatMap((change) =>
+        change.type === "delete" && change.deletedAt !== undefined
+          ? [{ contentHash: change.contentHash, deletedAt: change.deletedAt }]
+          : []
+      )
+      const batchState =
+        applied.length > 0
+          ? applyEffectState(state, {
+              addedServerHashes: [],
+              removedServerHashes: applied.map(
+                (tombstone) => tombstone.contentHash
+              ),
+              appliedTombstones: applied,
+            })
+          : state
+      if (completions.length === 0 && applied.length === 0) return
       // The batch's outbox rows are finished the moment its geometry is
       // stored. Leaving them for the end of the page would strand them if the
       // page is interrupted: the commit above moved the library revision,
       // which is part of every effect key, so a replay enqueues new rows and
       // never revisits these. The cursor itself is unchanged here.
       const committed = await options.repository.commitStateAndOutbox({
-        state,
+        state: batchState,
         complete: completions,
       })
       if (!committed) {
@@ -850,6 +873,7 @@ export function createActivitySyncExecutor(
           "The sync lease changed before a downloaded batch was committed."
         )
       }
+      state = batchState
     }
 
     const localResult = await executeLocalOutbox()

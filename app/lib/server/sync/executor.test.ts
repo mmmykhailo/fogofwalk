@@ -837,6 +837,88 @@ describe("ActivitySyncExecutor batched downloads", () => {
     expect(resumed.state.serverHashes).toEqual(HASHES.slice(1))
   })
 
+  test("records a batch's deletion as applied even if the page never finishes", async () => {
+    const [kept, deleted] = [HASHES[0]!, HASHES[1]!]
+    const library = createActivityLibrary(
+      createMemoryActivityLibraryRepository([activity("local", deleted)])
+    )
+    const repository = createMemorySyncRepository({})
+    // The device already shares history with the server and knows this copy.
+    await repository.saveState({
+      cursor: 5,
+      lastSyncAt: 0,
+      serverHashes: [deleted],
+      receivedHashes: [deleted],
+    })
+    const pages = new Map<number, ManifestPage>([
+      [
+        5,
+        {
+          activities: [meta(kept)],
+          deletions: [{ contentHash: deleted, deletedAt: 8 }],
+          cursor: 9,
+          hasMore: false,
+        },
+      ],
+    ])
+    const controller = new AbortController()
+
+    await createActivitySyncExecutor({
+      repository,
+      library,
+      transport: transportFor(pages, {
+        // The page dies after the deletion's batch, before its final commit.
+        download: async () => {
+          controller.abort()
+          throw controller.signal.reason
+        },
+      }),
+      owner: "first-run",
+      random: () => 0,
+      signal: controller.signal,
+      downloadCommitActivities: 1,
+    })
+      .run()
+      .catch(() => undefined)
+
+    expect(library.getSnapshot().activities).toHaveLength(0)
+    const interrupted = await repository.loadState()
+    expect(interrupted).toMatchObject({
+      cursor: 5,
+      appliedTombstones: { [deleted]: 8 },
+      serverHashes: [],
+    })
+    expect(interrupted?.receivedHashes).toBeUndefined()
+
+    // The user imports the same file again; the replay must upload it.
+    await library.dispatch({
+      type: "import",
+      operationId: "reimport",
+      activities: [activity("reimported", deleted)],
+    })
+    const uploads: string[] = []
+    await createActivitySyncExecutor({
+      repository,
+      library,
+      transport: transportFor(pages, {
+        upload: async (value) => {
+          uploads.push(value.contentHash ?? "")
+        },
+      }),
+      owner: "second-run",
+      random: () => 0,
+      now: () => Date.now() + 10 * 60_000,
+    }).run()
+
+    expect(uploads).toEqual([deleted])
+    expect(
+      library
+        .getSnapshot()
+        .activities.map(({ contentHash }) => contentHash)
+        .sort()
+    ).toEqual([kept, deleted].sort())
+  })
+
   test("retires only stale planned rows, never device-originated ones", async () => {
     const local = activity("local-a", "9".repeat(64))
     const library = createActivityLibrary(
