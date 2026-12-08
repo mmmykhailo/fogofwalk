@@ -15,6 +15,7 @@ import {
 } from "./executor"
 import { createSyncTransportError, type SyncTransport } from "./transport"
 import { isSyncCancellationError } from "./cancellation"
+import { summarizeSyncOutbox } from "./status"
 import {
   createActivityDeleteOutboxItem,
   createActivityMetadataOutboxItems,
@@ -719,6 +720,13 @@ describe("ActivitySyncExecutor batched downloads", () => {
         .sort()
     ).toEqual([HASHES[0], HASHES[1]])
     expect((await repository.loadState())?.cursor ?? 0).toBe(0)
+    // The stored batch's rows are already finished; they are not left for a
+    // page end that never comes.
+    const afterInterrupt = await repository.loadOutbox()
+    expect(afterInterrupt).toHaveLength(5)
+    expect(
+      afterInterrupt.filter((item) => item.status === "complete")
+    ).toHaveLength(2)
 
     const resumedDownloads: string[] = []
     const resumed = await createActivitySyncExecutor({
@@ -740,6 +748,68 @@ describe("ActivitySyncExecutor batched downloads", () => {
     expect(resumedDownloads.sort()).toEqual([HASHES[2], HASHES[3], HASHES[4]])
     expect(resumed.state.cursor).toBe(9)
     expect(library.getSnapshot().activities).toHaveLength(5)
+    // The stored batch moved the library revision, so the replay enqueued the
+    // remaining downloads under new keys. The interrupted run's rows for them
+    // must be retired, or the outbox reports pending work forever.
+    const outbox = await repository.loadOutbox()
+    expect(outbox.filter((item) => item.status !== "complete")).toEqual([])
+    expect(summarizeSyncOutbox(outbox)).toMatchObject({
+      pendingCount: 0,
+      inFlightCount: 0,
+      retryableCount: 0,
+      permanentCount: 0,
+    })
+  })
+
+  test("retires only stale planned rows, never device-originated ones", async () => {
+    const local = activity("local-a", "9".repeat(64))
+    const library = createActivityLibrary(
+      createMemoryActivityLibraryRepository([local])
+    )
+    const repository = createMemorySyncRepository({})
+    // A stale planned download from an older library revision ...
+    const stalePlanned = await repository.enqueueOutbox({
+      dedupeKey: `activity:download:${HASHES[0]}:0:1`,
+      operation: "download",
+      payload: {
+        kind: "download",
+        intentId: "stale",
+        contentHash: HASHES[0],
+        remote: meta(HASHES[0]!),
+        libraryRevision: 0,
+      },
+    })
+    // ... and a local deletion that is waiting for its retry time.
+    const localDelete = await repository.enqueueOutbox({
+      ...createActivityDeleteOutboxItem(local, "op-delete", 0)!,
+      availableAt: Date.now() + 60 * 60_000,
+    })
+
+    await createActivitySyncExecutor({
+      repository,
+      library,
+      transport: transportFor(
+        new Map([
+          [
+            0,
+            {
+              activities: [meta(local.contentHash!)],
+              deletions: [],
+              cursor: 3,
+              hasMore: false,
+            },
+          ],
+        ])
+      ),
+      owner: "test-executor",
+      random: () => 0,
+    }).run()
+
+    const byId = new Map(
+      (await repository.loadOutbox()).map((item) => [item.id, item])
+    )
+    expect(byId.get(stalePlanned.id)?.status).toBe("complete")
+    expect(byId.get(localDelete.id)?.status).toBe("pending")
   })
 
   test("does not advance the cursor when a batch cannot be stored", async () => {

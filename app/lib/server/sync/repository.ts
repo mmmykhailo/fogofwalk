@@ -105,6 +105,12 @@ export interface SyncRepository {
   claimOutbox(options: ClaimOutboxOptions): Promise<SyncOutboxItem[]>
   /** Reclaim effects left leased by a page that was unloaded. */
   recoverInFlightOutbox?(): Promise<number>
+  /**
+   * Mark unfinished effects as complete because they can no longer run: the
+   * plan that produced them was replaced. An effect another tab still holds
+   * under a live lease is left alone. Returns how many were retired.
+   */
+  retireOutbox?(ids: readonly string[], now: number): Promise<number>
   completeOutbox(id: string, leaseId: string): Promise<boolean>
   failOutbox(
     id: string,
@@ -321,6 +327,23 @@ function canClaim(item: SyncOutboxItem, now: number): boolean {
     return item.availableAt <= now
   }
   return item.status === "in-flight" && (item.leaseUntil ?? 0) <= now
+}
+
+/** Unfinished and not currently owned by a live lease. */
+function canRetire(item: SyncOutboxItem, now: number): boolean {
+  if (item.status === "pending" || item.status === "retryable") return true
+  return item.status === "in-flight" && (item.leaseUntil ?? 0) <= now
+}
+
+function retiredItem(item: SyncOutboxItem, now: number): SyncOutboxItem {
+  return {
+    ...item,
+    status: "complete",
+    updatedAt: now,
+    leaseId: undefined,
+    leaseOwner: undefined,
+    leaseUntil: undefined,
+  }
 }
 
 function claimItem(
@@ -691,6 +714,33 @@ export function createIndexedDbSyncRepository(
     return recovered
   }
 
+  async function retireOutbox(
+    ids: readonly string[],
+    now: number
+  ): Promise<number> {
+    if (ids.length === 0) return 0
+    const db = await openStorageDatabase()
+    if (!db) return 0
+    const tx = db.transaction("sync-outbox", "readwrite")
+    const store = tx.objectStore("sync-outbox")
+    const wanted = new Set(ids)
+    const items = await requestResult<SyncOutboxItem[]>(store.getAll())
+    let retired = 0
+    for (const item of items) {
+      if (
+        !wanted.has(item.id) ||
+        !belongsToScope(item, accountId) ||
+        !canRetire(item, now)
+      ) {
+        continue
+      }
+      store.put(retiredItem(item, now))
+      retired++
+    }
+    await transactionResult(tx)
+    return retired
+  }
+
   async function completeOutbox(id: string, leaseId: string): Promise<boolean> {
     const db = await openStorageDatabase()
     if (!db) return false
@@ -799,6 +849,7 @@ export function createIndexedDbSyncRepository(
     loadOutbox,
     claimOutbox,
     recoverInFlightOutbox,
+    retireOutbox,
     completeOutbox,
     failOutbox,
     adoptUnscopedOutbox,
@@ -1075,6 +1126,26 @@ export function createMemorySyncRepository(
     return recovered
   }
 
+  async function retireOutbox(
+    ids: readonly string[],
+    timestamp: number
+  ): Promise<number> {
+    let retired = 0
+    for (const id of ids) {
+      const item = items.get(id)
+      if (
+        !item ||
+        !belongsToScope(item, accountId) ||
+        !canRetire(item, timestamp)
+      ) {
+        continue
+      }
+      items.set(id, retiredItem(item, timestamp))
+      retired++
+    }
+    return retired
+  }
+
   async function completeOutbox(id: string, leaseId: string): Promise<boolean> {
     const item = items.get(id)
     if (
@@ -1166,6 +1237,7 @@ export function createMemorySyncRepository(
     loadOutbox,
     claimOutbox,
     recoverInFlightOutbox,
+    retireOutbox,
     completeOutbox,
     failOutbox,
     adoptUnscopedOutbox,

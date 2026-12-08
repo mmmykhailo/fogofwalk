@@ -198,7 +198,10 @@ interface ExecutedPage {
 }
 
 /** Persists remote changes that are ready before the page has finished. */
-type RemoteChangeFlush = (changes: RemoteChange[]) => Promise<void>
+type RemoteChangeFlush = (
+  changes: RemoteChange[],
+  completions: readonly { id: string; leaseId: string }[]
+) => Promise<void>
 
 function remoteChangePointCount(change: RemoteChange): number {
   return change.type === "upsert" ? change.activity.coordinates.length : 0
@@ -312,6 +315,21 @@ function metadataKey(activity: UploadActivityIntent): string {
     activity.activity.activityType ?? null,
     activity.activity.startSunPhase ?? null,
   ])
+}
+
+/** A row this executor derived from a sync plan, not a device-originated one. */
+function isPlannedEffectPayload(payload: unknown): boolean {
+  if (hasLocalActivityEffectSource(payload)) return false
+  const kind =
+    typeof payload === "object" && payload !== null
+      ? (payload as { kind?: unknown }).kind
+      : undefined
+  return (
+    kind === "upload" ||
+    kind === "download" ||
+    kind === "metadata" ||
+    kind === "tombstone"
+  )
 }
 
 function intentDedupeKey(intent: SyncIntent, libraryRevision: number): string {
@@ -713,7 +731,10 @@ export function createActivitySyncExecutor(
     // Remote geometry becomes durable as soon as a batch is ready. The cursor
     // and outbox completions still wait for the end of the page, so a crash
     // mid-page replays the manifest and finds these activities already local.
-    const commitRemoteChanges: RemoteChangeFlush = async (changes) => {
+    const commitRemoteChanges: RemoteChangeFlush = async (
+      changes,
+      completions
+    ) => {
       if (changes.length === 0) return
       throwIfSyncAborted(signal)
       await options.library.initialize()
@@ -727,6 +748,21 @@ export function createActivitySyncExecutor(
       updatedCount += commit.change.updated.length
       addedActivities.push(...commit.change.added)
       deletedIds.push(...commit.change.removed.map((activity) => activity.id))
+      if (completions.length === 0) return
+      // The batch's outbox rows are finished the moment its geometry is
+      // stored. Leaving them for the end of the page would strand them if the
+      // page is interrupted: the commit above moved the library revision,
+      // which is part of every effect key, so a replay enqueues new rows and
+      // never revisits these. The cursor itself is unchanged here.
+      const committed = await options.repository.commitStateAndOutbox({
+        state,
+        complete: completions,
+      })
+      if (!committed) {
+        throw new Error(
+          "The sync lease changed before a downloaded batch was committed."
+        )
+      }
     }
 
     const localResult = await executeLocalOutbox()
@@ -787,7 +823,8 @@ export function createActivitySyncExecutor(
       )
 
       // Whatever the batches above did not already persist.
-      await commitRemoteChanges(pageResult.changes)
+      // Their outbox rows complete with the page's state commit below.
+      await commitRemoteChanges(pageResult.changes, [])
       throwIfSyncAborted(signal)
       if (pageResult.metadataPatches.length > 0) {
         throwIfSyncAborted(signal)
@@ -879,6 +916,28 @@ export function createActivitySyncExecutor(
       throwIfSyncAborted(signal)
       items.set(intent.intentId, item)
     }
+
+    // Planned effects are keyed by library revision. When an earlier run was
+    // interrupted, or stored part of a page before failing, the revision has
+    // moved and that run's unfinished rows no longer match any key: nothing
+    // would ever claim them and the outbox would report pending work forever.
+    // This plan was rebuilt from the same manifest cursor, so it already
+    // carries everything those rows stood for. Device-originated effects
+    // (`source: "local"`) are not derived from a plan and are never retired.
+    const planned = new Set([...items.values()].map((item) => item.id))
+    const stale = [...existing.values()]
+      .filter(
+        (item) =>
+          !planned.has(item.id) &&
+          item.status !== "complete" &&
+          item.status !== "permanent" &&
+          isPlannedEffectPayload(item.payload)
+      )
+      .map((item) => item.id)
+    if (stale.length > 0) {
+      await options.repository.retireOutbox?.(stale, now())
+      throwIfSyncAborted(signal)
+    }
     return items
   }
 
@@ -959,6 +1018,8 @@ export function createActivitySyncExecutor(
     const completedIntentIds = new Set(completedWithoutWork)
     const completions: { id: string; leaseId: string }[] = []
     let changes: RemoteChange[] = []
+    // Completions of the effects whose changes are still waiting in `changes`.
+    let changeCompletions: { id: string; leaseId: string }[] = []
     let pendingChangePoints = 0
     const appliedTombstones: { contentHash: string; deletedAt: number }[] = []
     const addedServerHashes: string[] = []
@@ -1049,7 +1110,9 @@ export function createActivitySyncExecutor(
         if (result.removedServerHash)
           removedServerHashes.push(result.removedServerHash)
         completedIntentIds.add(intentId)
-        completions.push({ id: claimed.id, leaseId: claimed.leaseId })
+        const completion = { id: claimed.id, leaseId: claimed.leaseId }
+        if (result.change) changeCompletions.push(completion)
+        else completions.push(completion)
       } catch (error) {
         if (signal?.aborted || isSyncCancellationError(error)) {
           throwIfSyncAborted(signal)
@@ -1092,12 +1155,18 @@ export function createActivitySyncExecutor(
         // Hand the batch over and drop the reference so its geometry is not
         // kept alive here for the rest of the page.
         const batch = changes
+        const batchCompletions = changeCompletions
         changes = []
+        changeCompletions = []
         pendingChangePoints = 0
-        await flushChanges(batch)
+        await flushChanges(batch, batchCompletions)
         throwIfSyncAborted(signal)
       }
     }
+
+    // Changes still waiting are stored by the caller, and their rows complete
+    // with the page.
+    completions.push(...changeCompletions)
 
     return {
       completedIntentIds,

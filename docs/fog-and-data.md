@@ -242,9 +242,14 @@ these properties when touching imports, workers, or map rendering:
   `SYNC_PAGE_SIZE` activities. The executor hands downloaded geometry to the
   library every `DEFAULT_DOWNLOAD_COMMIT_ACTIVITIES` activities or
   `DEFAULT_DOWNLOAD_COMMIT_POINTS` points instead of keeping the whole page in
-  memory for one final commit. The cursor and outbox completions still move
-  only at the end of the page, so an interrupted page is replayed and finds
-  the stored activities already local. A batch that cannot be stored aborts
+  memory for one final commit. Each batch's outbox rows are completed in the
+  same step; the cursor still moves only at the end of the page, so an
+  interrupted page is replayed and finds the stored activities already
+  local. Because a stored batch moves the library revision, which is part of
+  every planned effect key, the replay enqueues the remaining effects under
+  new keys; `enqueueEffects` therefore retires the older run's unfinished
+  planned rows (`retireOutbox`), never device-originated ones, so the outbox
+  does not report pending work forever. A batch that cannot be stored aborts
   the run; it must never be recorded as one failed effect, or the cursor
   could advance past activities that were not saved.
 - `saveUniqueDistances` intentionally stays one atomic transaction: chunking it
