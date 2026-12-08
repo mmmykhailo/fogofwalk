@@ -341,7 +341,6 @@ function canClaim(item: SyncOutboxItem, now: number): boolean {
   return item.status === "in-flight" && (item.leaseUntil ?? 0) <= now
 }
 
-/** Unfinished and not currently owned by a live lease. */
 /** Hashes of the activities a library commit newly stored. */
 export function addedContentHashes(commit: {
   change: { added: readonly { contentHash?: string }[] }
@@ -366,6 +365,7 @@ export function withReceivedHashes(
   }
 }
 
+/** Unfinished and not currently owned by a live lease. */
 function canRetire(item: SyncOutboxItem, now: number): boolean {
   if (
     item.status === "pending" ||

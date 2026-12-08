@@ -68,7 +68,6 @@ export interface ActivityLibraryRepository {
   ): Promise<LibraryMetadataCommit>
 }
 
-/** Durable effects that must be committed with a canonical library mutation. */
 /**
  * A write that must land in the same transaction as a library commit, or not
  * at all. Sync uses it to record where downloaded geometry came from: stored
@@ -90,6 +89,7 @@ export interface LibraryCommitCompanion {
   ): void | Promise<void>
 }
 
+/** Durable effects that must be committed with a canonical library mutation. */
 export interface ActivityLibraryCommitOptions {
   companion?: LibraryCommitCompanion
   /**

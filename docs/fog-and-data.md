@@ -305,6 +305,10 @@ these properties when touching imports, workers, or map rendering:
   executor runs everything that changes the library first and uploads last:
   the hold never spans the rate-limited upload phase, and the last downloads
   are stored before it begins.
+- **Held notices are throttled, not silenced.** While notices are held, one
+  is still sent every `HELD_BROADCAST_INTERVAL_MS`, and the rest on release
+  and on `pagehide`. iOS can kill the syncing page with no event at all, and
+  other tabs must not be left on the old library until they reload.
 - **A conflict reload is published as a change.** When a commit finds that
   another tab moved the revision, the library reloads and first tells its
   listeners what that tab changed (`changeBetween`), then reports its own
@@ -312,7 +316,7 @@ these properties when touching imports, workers, or map rendering:
   miss the other tab's activities while the map shows them, and the fog would
   be cached as complete. This matters most while notices are held.
   `changeBetween` treats two records with the same `contentHash` as the same
-  geometry and compares only metadata, with the defaults storage fills in
+  geometry and compares only the small fields (metadata, `format`, `laps`, `stats`), with the defaults storage fills in
   (`isPublic: false`) and without `uniqueDistanceKm`; a spurious "updated"
   record makes the fog rebuild from scratch, and comparing by hash avoids
   serializing every route twice.

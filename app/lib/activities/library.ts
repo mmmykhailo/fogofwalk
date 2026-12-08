@@ -23,6 +23,13 @@ import { activityToSummary, isActivitySummary } from "~/lib/storage"
 
 const CHANNEL_NAME = "fogofwalk:activity-library"
 const LOCK_NAME = "fogofwalk:activity-library-write"
+/**
+ * How often a held notice is still let through. A writer holding notices can
+ * be killed with no chance to send the last one (iOS ending the page is the
+ * case sync batching exists for), so other tabs must never be more than this
+ * far behind; each notice costs them a library reload, so not more often.
+ */
+export const HELD_BROADCAST_INTERVAL_MS = 10_000
 
 function freezeActivity(activity: ParsedActivity): ParsedActivity {
   // `stats` is frozen too: records are shared by every consumer, and a value
@@ -248,10 +255,22 @@ function sameActivity(
     first.startSunPhase === second.startSunPhase &&
     (first.startedAtMs ?? null) === (second.startedAtMs ?? null)
   // The content hash is the geometry identity, so two records that share one
-  // differ only in metadata. This also keeps a reload from serializing every
-  // route's coordinates twice on the main thread.
+  // have the same coordinates and only the small fields are compared. This
+  // keeps a reload from serializing every route twice on the main thread.
+  // Those fields still matter: a download merged into an existing record in
+  // another tab replaces its `stats` and `laps`.
   if (first.contentHash && second.contentHash) {
-    return first.contentHash === second.contentHash && sameMetadata
+    const small = (activity: LibrarySnapshot["activities"][number]) =>
+      JSON.stringify({
+        format: activity.format,
+        laps: activity.laps,
+        stats: { ...activity.stats, uniqueDistanceKm: 0 },
+      })
+    return (
+      first.contentHash === second.contentHash &&
+      sameMetadata &&
+      small(first) === small(second)
+    )
   }
   if (!sameMetadata) return false
   const comparable = (activity: LibrarySnapshot["activities"][number]) =>
@@ -366,6 +385,15 @@ export function createActivityLibrary(
   let broadcastHolds = 0
   let heldBroadcast: { revision: number; coverageRevision: number } | null =
     null
+  let lastHeldBroadcastAt = 0
+
+  function flushHeldBroadcast(): void {
+    if (!heldBroadcast) return
+    const { revision, coverageRevision } = heldBroadcast
+    heldBroadcast = null
+    lastHeldBroadcastAt = Date.now()
+    channel?.postMessage({ kind: "revision", revision, coverageRevision })
+  }
 
   function postRevisionBroadcast(
     revision: number,
@@ -373,22 +401,23 @@ export function createActivityLibrary(
   ): void {
     if (broadcastHolds > 0) {
       heldBroadcast = { revision, coverageRevision }
+      if (Date.now() - lastHeldBroadcastAt >= HELD_BROADCAST_INTERVAL_MS) {
+        flushHeldBroadcast()
+      }
       return
     }
     channel?.postMessage({ kind: "revision", revision, coverageRevision })
   }
 
   function deferBroadcasts(): () => void {
+    if (broadcastHolds === 0) lastHeldBroadcastAt = Date.now()
     broadcastHolds++
     let released = false
     return () => {
       if (released) return
       released = true
       broadcastHolds--
-      if (broadcastHolds > 0 || !heldBroadcast) return
-      const { revision, coverageRevision } = heldBroadcast
-      heldBroadcast = null
-      postRevisionBroadcast(revision, coverageRevision)
+      if (broadcastHolds === 0) flushHeldBroadcast()
     }
   }
 
@@ -581,12 +610,7 @@ export function createActivityLibrary(
     // A held notice exists only in memory. If the tab is closed while a sync
     // is still storing a page, send it on the way out so the other tabs do
     // not miss every commit made so far.
-    window.addEventListener?.("pagehide", () => {
-      if (!heldBroadcast) return
-      const { revision, coverageRevision } = heldBroadcast
-      heldBroadcast = null
-      channel?.postMessage({ kind: "revision", revision, coverageRevision })
-    })
+    window.addEventListener?.("pagehide", flushHeldBroadcast)
     channel.onmessage = (event: MessageEvent<unknown>) => {
       const data = event.data
       if (isMetadataBroadcast(data)) {
@@ -872,6 +896,9 @@ export function createActivityLibrary(
   }
 
   function close(): void {
+    if (typeof window !== "undefined") {
+      window.removeEventListener?.("pagehide", flushHeldBroadcast)
+    }
     channel?.close()
     channel = null
     listeners.clear()

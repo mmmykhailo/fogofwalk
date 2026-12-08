@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import type { ParsedActivity } from "~/types/activities"
-import { createActivityLibrary } from "./library"
+import { createActivityLibrary, HELD_BROADCAST_INTERVAL_MS } from "./library"
 import { createMemoryActivityLibraryRepository } from "./repository"
 
 function activity(id: string): ParsedActivity {
@@ -155,6 +155,86 @@ describe("activity library metadata broadcasts", () => {
   })
 })
 
+describe("activity library held broadcasts", () => {
+  test("lets a notice through at intervals so a killed writer cannot strand other tabs", async () => {
+    const globals = globalThis as {
+      window?: unknown
+      BroadcastChannel?: unknown
+    }
+    const originalWindow = globals.window
+    const originalBroadcastChannel = globals.BroadcastChannel
+    const originalNow = Date.now
+    const pageListeners = new Map<string, () => void>()
+    globals.window = {
+      addEventListener: (type: string, listener: () => void) =>
+        pageListeners.set(type, listener),
+      removeEventListener: (type: string) => pageListeners.delete(type),
+    }
+    globals.BroadcastChannel = TestBroadcastChannel
+    let now = 1_000_000
+    Date.now = () => now
+
+    try {
+      const library = createActivityLibrary(
+        createMemoryActivityLibraryRepository([])
+      )
+      await library.initialize()
+      const heard: number[] = []
+      const otherTab = new TestBroadcastChannel("fogofwalk:activity-library")
+      otherTab.onmessage = (event) =>
+        heard.push((event.data as { revision: number }).revision)
+      const settle = () => new Promise<void>((resolve) => setTimeout(resolve))
+      const store = (id: string) =>
+        library.dispatch({
+          type: "import",
+          operationId: id,
+          activities: [activity(id)],
+        })
+
+      // A sync stores a page in batches; nothing is sent for each of them.
+      const release = library.deferBroadcasts()
+      await store("a")
+      await store("b")
+      await settle()
+      expect(heard).toEqual([])
+
+      // But not for longer than the interval: if the page is killed now,
+      // the other tab already knows about everything up to this batch.
+      now += HELD_BROADCAST_INTERVAL_MS
+      await store("c")
+      await settle()
+      expect(heard).toEqual([3])
+
+      await store("d")
+      await settle()
+      expect(heard).toEqual([3])
+
+      // A normal end of the hold, or the page going away, sends the rest.
+      pageListeners.get("pagehide")?.()
+      await settle()
+      expect(heard).toEqual([3, 4])
+      await store("e")
+      release()
+      await settle()
+      expect(heard).toEqual([3, 4, 5])
+
+      library.close()
+      expect(pageListeners.has("pagehide")).toBe(false)
+      otherTab.close()
+    } finally {
+      Date.now = originalNow
+      if (originalWindow === undefined) delete globals.window
+      else globals.window = originalWindow
+      if (originalBroadcastChannel === undefined) {
+        delete globals.BroadcastChannel
+      } else {
+        globals.BroadcastChannel = originalBroadcastChannel
+      }
+      TestBroadcastChannel.instances.clear()
+    }
+  })
+})
+
 describe("activity library conflicts", () => {
   test("tells listeners what another tab committed before reporting its own change", async () => {
     // Two tabs over one store; tab A's notices are being held, so tab B
@@ -242,6 +322,32 @@ describe("activity library conflicts", () => {
 
     // An update would make the fog rebuild from scratch instead of appending.
     expect(updates).toEqual([[], []])
+  })
+
+  test("reports a record whose stats another tab replaced as updated", async () => {
+    // Another tab merged a downloaded copy into an existing record: same
+    // geometry and hash, different stats.
+    const base = createMemoryActivityLibraryRepository([activity("one")])
+    const tabA = createActivityLibrary(base)
+    const tabB = createActivityLibrary(base)
+    await tabA.initialize()
+    await tabB.initialize()
+    const updates: string[][] = []
+    tabA.subscribe((_, change) =>
+      updates.push(change.updated.map(({ id }) => id))
+    )
+    const merged = activity("one")
+    merged.stats = { ...merged.stats, elevationGainM: 120 }
+
+    await tabB.dispatch({
+      type: "applyRemote",
+      operationId: "merge",
+      changes: [{ type: "upsert", activity: merged }],
+    })
+    await tabA.refresh()
+
+    expect(updates).toEqual([["one"]])
+    expect(tabA.getSnapshot().activities[0]?.stats.elevationGainM).toBe(120)
   })
 
   test("freezes stats so a shared record cannot be edited in place", async () => {
