@@ -634,7 +634,22 @@ function stateAfterPage(
   if (requiredFailed) {
     const safe = new Map(Object.entries(base.appliedTombstones ?? {}))
     if (base.cursor === 0) {
+      // A cursor-zero walk treats tombstones as history it has nothing to
+      // apply to. That is not true of a hash this device downloaded in an
+      // unfinished page: its tombstone is a real deletion still to be made,
+      // and marking it applied before its effect finishes would let the next
+      // run upload the copy back.
+      const awaited = new Set(base.receivedHashes ?? [])
+      for (const intent of plan.intents) {
+        if (
+          intent.type === "apply-remote-tombstone" &&
+          completedIntentIds.has(intent.intentId)
+        ) {
+          awaited.delete(intent.contentHash)
+        }
+      }
       for (const tombstone of deletions) {
+        if (awaited.has(tombstone.contentHash)) continue
         const current = safe.get(tombstone.contentHash)
         if (current === undefined || tombstone.deletedAt > current) {
           safe.set(tombstone.contentHash, tombstone.deletedAt)
@@ -778,42 +793,6 @@ export function createActivitySyncExecutor(
     ) => {
       if (changes.length === 0) return
       throwIfSyncAborted(signal)
-      // Record where this geometry comes from before it is stored. A replay
-      // finds these activities locally, and a local copy with a tombstone
-      // otherwise reads as a deliberate re-import and is uploaded back,
-      // undoing a deletion made on another device. The record goes first
-      // because the two stores cannot share a transaction here: if the page
-      // dies in between, a recorded hash with no local copy is inert (the
-      // replay simply downloads it), while a stored copy with no record is
-      // exactly that resurrection.
-      const received = new Set(state.receivedHashes ?? [])
-      const known = new Set(state.serverHashes)
-      for (const change of changes) {
-        const hash =
-          change.type === "upsert" ? change.activity.contentHash : undefined
-        if (!hash) continue
-        received.add(hash)
-        known.add(hash)
-      }
-      if (received.size !== (state.receivedHashes?.length ?? 0)) {
-        const recorded: SyncState = {
-          ...state,
-          serverHashes: [...known].sort(),
-          receivedHashes: [...received].sort(),
-        }
-        const saved = await options.repository.commitStateAndOutbox({
-          state: recorded,
-          complete: [],
-        })
-        if (!saved) {
-          throw new Error(
-            "The sync lease changed before a downloaded batch was recorded."
-          )
-        }
-        state = recorded
-        throwIfSyncAborted(signal)
-      }
-
       await options.library.initialize()
       throwIfSyncAborted(signal)
       const commit = await options.library.dispatch({
@@ -920,6 +899,37 @@ export function createActivitySyncExecutor(
       })
       if (plan.diagnostics.length > 0) {
         throw createSyncExecutorProtocolError(plan.diagnostics[0]!.message)
+      }
+
+      // Record what this page is about to download before any of it is
+      // stored. Batches become durable while the cursor still points at the
+      // start of the page; a replay finds those activities locally, and a
+      // local copy with a tombstone otherwise reads as a deliberate re-import
+      // and is uploaded back, undoing a deletion made on another device. The
+      // record goes first, once per page, because the two stores cannot
+      // share a transaction: a recorded hash with no local copy is inert (the
+      // replay downloads it), a stored copy with no record is exactly that
+      // resurrection.
+      const received = new Set(state.receivedHashes ?? [])
+      for (const intent of plan.intents) {
+        if (intent.type === "download") received.add(intent.contentHash)
+      }
+      if (received.size !== (state.receivedHashes?.length ?? 0)) {
+        const recorded: SyncState = {
+          ...state,
+          receivedHashes: [...received].sort(),
+        }
+        const saved = await options.repository.commitStateAndOutbox({
+          state: recorded,
+          complete: [],
+        })
+        if (!saved) {
+          throw new Error(
+            "The sync lease changed before a page's downloads were recorded."
+          )
+        }
+        state = recorded
+        throwIfSyncAborted(signal)
       }
 
       const pageResult = await executePage(

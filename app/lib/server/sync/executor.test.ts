@@ -788,10 +788,11 @@ describe("ActivitySyncExecutor batched downloads", () => {
       .run()
       .catch(() => undefined)
 
-    // The stored batch is on record as the server's, with the cursor still 0.
+    // The page's downloads, the stored batch among them, are on record as
+    // the server's, with the cursor still 0.
     expect(await repository.loadState()).toMatchObject({
       cursor: 0,
-      receivedHashes: [HASHES[0], HASHES[1]],
+      receivedHashes: HASHES,
     })
 
     // Another device deletes the first activity before this one retries.
@@ -888,7 +889,8 @@ describe("ActivitySyncExecutor batched downloads", () => {
       appliedTombstones: { [deleted]: 8 },
       serverHashes: [],
     })
-    expect(interrupted?.receivedHashes).toBeUndefined()
+    // Only the download that never arrived is still awaited.
+    expect(interrupted?.receivedHashes).toEqual([kept])
 
     // The user imports the same file again; the replay must upload it.
     await library.dispatch({
@@ -917,6 +919,72 @@ describe("ActivitySyncExecutor batched downloads", () => {
         .activities.map(({ contentHash }) => contentHash)
         .sort()
     ).toEqual([kept, deleted].sort())
+  })
+
+  test("does not mark a received copy's tombstone applied before its deletion finishes", async () => {
+    const [first, second] = [HASHES[0]!, HASHES[1]!]
+    const base = createMemoryActivityLibraryRepository([])
+    const library = createActivityLibrary(base)
+    const repository = createMemorySyncRepository({})
+    const pages = (deletions: ManifestPage["deletions"]) =>
+      new Map<number, ManifestPage>([
+        [
+          0,
+          {
+            activities: deletions.length
+              ? [meta(second)]
+              : [meta(first), meta(second)],
+            deletions,
+            cursor: 9,
+            hasMore: false,
+          },
+        ],
+      ])
+    const uploads: string[] = []
+    let runs = 0
+    let stuck = true
+    const run = (manifest: Map<number, ManifestPage>) =>
+      createActivitySyncExecutor({
+        repository,
+        library,
+        transport: transportFor(manifest, {
+          download: async (contentHash) => {
+            if (contentHash === second) throw new Error("body unavailable")
+            return payload()
+          },
+          upload: async (value) => {
+            uploads.push(value.contentHash ?? "")
+          },
+        }),
+        owner: `run-${runs}`,
+        random: () => 0,
+        now: () => Date.now() + runs++ * 60 * 60_000,
+        downloadCommitActivities: 1,
+      }).run()
+
+    // A cursor-zero page stores the first activity and is held by the second.
+    await run(pages([]))
+    expect(library.getSnapshot().activities).toHaveLength(1)
+
+    // Deleted elsewhere. On the replay the deletion's effect does not finish:
+    // another tab still holds its outbox row.
+    const tombstoned = pages([{ contentHash: first, deletedAt: 8 }])
+    const claim = repository.claimOutbox.bind(repository)
+    repository.claimOutbox = async (options) => {
+      const claimed = await claim(options)
+      if (!stuck) return claimed
+      // Its lease is taken and never completed, as if another tab held it.
+      return claimed.filter((item) => item.operation !== "delete")
+    }
+    const held = await run(tombstoned)
+    expect(held.state.cursor).toBe(0)
+    expect(held.state.appliedTombstones?.[first]).toBeUndefined()
+
+    // Once the effect can run, the copy is deleted, never uploaded back.
+    stuck = false
+    await run(tombstoned)
+    expect(uploads).toEqual([])
+    expect(library.getSnapshot().activities).toHaveLength(0)
   })
 
   test("retires only stale planned rows, never device-originated ones", async () => {
@@ -1070,11 +1138,7 @@ describe("ActivitySyncExecutor batched downloads", () => {
 
     // Whenever geometry reaches storage, its origin is already on record, so
     // a page killed between the two writes cannot leave an unmarked copy.
-    expect(recordedAtCommit).toEqual([
-      HASHES.slice(0, 2),
-      HASHES.slice(0, 4),
-      HASHES,
-    ])
+    expect(recordedAtCommit).toEqual([HASHES, HASHES, HASHES])
   })
 
   test("keeps a re-import made after the tombstone was applied while the cursor is held", async () => {
@@ -1120,14 +1184,17 @@ describe("ActivitySyncExecutor batched downloads", () => {
       }).run()
 
     await run(manifest([]))
-    expect((await repository.loadState())?.receivedHashes).toEqual([first])
+    expect((await repository.loadState())?.receivedHashes).toEqual([
+      first,
+      second,
+    ])
 
     // Deleted on another device: the tombstone is applied here.
     const tombstoned = manifest([{ contentHash: first, deletedAt: 8 }])
     const afterDelete = await run(tombstoned)
     expect(afterDelete.state.cursor).toBe(0)
     expect(library.getSnapshot().activities).toHaveLength(0)
-    expect(afterDelete.state.receivedHashes).toBeUndefined()
+    expect(afterDelete.state.receivedHashes).toEqual([second])
 
     // The user imports the same file again; later syncs must leave it alone.
     await library.dispatch({

@@ -220,11 +220,25 @@ function reconcileMetadataCommit(
   }
 }
 
+/**
+ * Whether two versions of a record are the same commit of it.
+ *
+ * `stats.uniqueDistanceKm` is left out: it is a derived value stored without
+ * a revision, and the copy in memory is not refreshed when it is saved. With
+ * it in the comparison, a reload after another tab's commit would report
+ * every activity whose value has moved this session as updated, and an
+ * update makes the fog rebuild from scratch instead of appending.
+ */
 function sameActivity(
   first: LibrarySnapshot["activities"][number],
   second: LibrarySnapshot["activities"][number]
 ): boolean {
-  return JSON.stringify(first) === JSON.stringify(second)
+  const comparable = (activity: LibrarySnapshot["activities"][number]) =>
+    JSON.stringify({
+      ...activity,
+      stats: { ...activity.stats, uniqueDistanceKm: 0 },
+    })
+  return comparable(first) === comparable(second)
 }
 
 function changeBetween(
@@ -306,6 +320,13 @@ export interface ActivityLibrary {
     options?: ActivityLibraryCommitOptions
   ): Promise<LibraryMetadataCommit>
   refresh(): Promise<void>
+  /**
+   * Stop telling other tabs about each commit until the returned function is
+   * called; they are then told once, about the latest revision. Every notice
+   * makes each other tab reload the whole library, so a writer that commits
+   * many revisions in a row (a sync storing batches) holds them.
+   */
+  deferBroadcasts(): () => void
   close(): void
 }
 
@@ -320,6 +341,34 @@ export function createActivityLibrary(
   let refreshPromise: Promise<void> | null = null
   let summaryRefreshPromise: Promise<void> | null = null
   let summarySnapshot: LibrarySummarySnapshot | null = null
+  let broadcastHolds = 0
+  let heldBroadcast: { revision: number; coverageRevision: number } | null =
+    null
+
+  function postRevisionBroadcast(
+    revision: number,
+    coverageRevision: number
+  ): void {
+    if (broadcastHolds > 0) {
+      heldBroadcast = { revision, coverageRevision }
+      return
+    }
+    channel?.postMessage({ kind: "revision", revision, coverageRevision })
+  }
+
+  function deferBroadcasts(): () => void {
+    broadcastHolds++
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      broadcastHolds--
+      if (broadcastHolds > 0 || !heldBroadcast) return
+      const { revision, coverageRevision } = heldBroadcast
+      heldBroadcast = null
+      postRevisionBroadcast(revision, coverageRevision)
+    }
+  }
 
   function notifyMetadataListeners(
     next: LibrarySummarySnapshot,
@@ -338,6 +387,12 @@ export function createActivityLibrary(
 
   function postMetadataBroadcast(commit: LibraryMetadataCommit): void {
     if (commit.updated.length === 0) return
+    // A metadata notice is applied on top of the revision before it, which
+    // the other tab has not been told about while notices are held.
+    if (broadcastHolds > 0) {
+      postRevisionBroadcast(commit.revision, commit.coverageRevision)
+      return
+    }
     channel?.postMessage({
       kind: "metadata",
       fromRevision: commit.fromRevision,
@@ -703,11 +758,10 @@ export function createActivityLibrary(
         for (const listener of listeners) {
           listener(shareSnapshot(commit.snapshot), cloneChange(commit.change))
         }
-        channel?.postMessage({
-          kind: "revision",
-          revision: commit.snapshot.revision,
-          coverageRevision: commit.snapshot.coverageRevision,
-        })
+        postRevisionBroadcast(
+          commit.snapshot.revision,
+          commit.snapshot.coverageRevision
+        )
         return {
           snapshot: shareSnapshot(commit.snapshot),
           change: cloneChange(commit.change),
@@ -782,6 +836,7 @@ export function createActivityLibrary(
     dispatch,
     dispatchMetadata,
     refresh,
+    deferBroadcasts,
     close,
   }
 }

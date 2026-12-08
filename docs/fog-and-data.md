@@ -274,18 +274,26 @@ these properties when touching imports, workers, or map rendering:
   does not report pending work forever. A batch that cannot be stored aborts
   the run; it must never be recorded as one failed effect, or the cursor
   could advance past activities that were not saved.
-- **A stored batch is recorded as the server's.** Before each batch reaches
-  the library, the executor writes its hashes to `SyncState.receivedHashes`
-  (and `serverHashes`). On a replay those activities are local, and the
-  planner treats a local copy with a tombstone as a deliberate re-import to
-  upload back; `serverHashes` cannot prevent that because a cursor-zero walk
-  ignores it. A hash in `receivedHashes` makes the planner apply the
-  tombstone instead. The record is written first because the two stores do
-  not share a transaction: a recorded hash with no local copy is inert, a
-  stored copy with no record is the resurrection. It covers only a tombstone
-  this device has not applied yet, and a hash leaves it when its tombstone
-  is applied or the cursor advances, so a later re-import of the same file
-  is uploaded, not deleted again.
+- **A page's downloads are recorded as the server's before any is stored.**
+  At the start of a page the executor writes the hashes it is about to
+  download to `SyncState.receivedHashes`, once. On a replay the stored ones
+  are local, and the planner treats a local copy with a tombstone as a
+  deliberate re-import to upload back; `serverHashes` cannot prevent that
+  because a cursor-zero walk ignores it. A hash in `receivedHashes` makes the
+  planner apply the tombstone instead. The record goes first because the two
+  stores do not share a transaction: a recorded hash with no local copy is
+  inert, a stored copy with no record is the resurrection. It covers only a
+  tombstone this device has not applied yet, and a hash leaves it when its
+  tombstone is applied or the cursor advances, so a later re-import of the
+  same file is uploaded, not deleted again. For the same reason a held
+  cursor-zero page does not mark such a tombstone applied until its deletion
+  has actually finished.
+- **Whole-library work waits for the run to end.** `runActivitySync` pauses
+  the unique-distance projection (`pause()`) and holds cross-tab notices
+  (`ActivityLibrary.deferBroadcasts()`) while the executor runs, and releases
+  both in `finally`. Otherwise each batch would start a whole-library
+  projection that the next batch discards, and make every other tab reload
+  the library.
 - **A batch's deletions are recorded with the batch.** The write that
   finishes a batch also adds its tombstones to `appliedTombstones` and drops
   their hashes from `receivedHashes` and `serverHashes`. This one goes after

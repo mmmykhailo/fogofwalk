@@ -32,6 +32,7 @@ import {
 } from "~/lib/storage"
 import {
   activityLibrary,
+  uniqueDistanceProjection,
   initializeActivityLibrary,
   mapStore,
 } from "~/lib/mapStore"
@@ -584,6 +585,11 @@ async function runActivitySync(
     stored.downloadedCount = 0
     stored.deletedIds = []
   }
+  // A page is stored in many small commits. Work that covers the whole
+  // library is held until the run ends and then done once: the unique-distance
+  // projection, and the notice that makes every other tab reload the library.
+  const resumeProjection = uniqueDistanceProjection.pause()
+  const resumeBroadcasts = activityLibrary.deferBroadcasts()
   const result = await createActivitySyncExecutor({
     repository,
     library: activityLibrary,
@@ -609,6 +615,10 @@ async function runActivitySync(
     .catch((error: unknown) => {
       publishStored()
       throw error
+    })
+    .finally(() => {
+      resumeBroadcasts()
+      resumeProjection()
     })
 
   // Metadata-only manifest echoes already reach every live projection through

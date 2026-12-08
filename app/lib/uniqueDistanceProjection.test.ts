@@ -338,6 +338,41 @@ describe("UniqueDistanceProjection durable-state reuse", () => {
     expect(changed).toEqual([["one"], ["one"], [], []])
   })
 
+  test("holds scheduled work while paused and runs the newest once", async () => {
+    const computed: number[] = []
+    const projection = createUniqueDistanceProjection({
+      compute: async (activities) => {
+        computed.push(activities.length)
+        return new Map()
+      },
+      save: async (_, options) => ({
+        status: "saved",
+        coverageRevision: options.coverageRevision!,
+      }),
+    })
+
+    // A sync stores a page in many commits; each one schedules the projection.
+    const resume = projection.pause()
+    projection.schedule(snapshot(1, [activity("one")]))
+    projection.schedule(snapshot(2, [activity("one"), activity("two")]))
+    projection.schedule(
+      snapshot(3, [activity("one"), activity("two"), activity("three")])
+    )
+    await projection.waitForIdle()
+    expect(computed).toEqual([])
+    expect(projection.getStatus()).toMatchObject({
+      queuedCoverageRevision: 3,
+    })
+
+    resume()
+    await projection.waitForIdle()
+    expect(computed).toEqual([3])
+    expect(projection.getStatus()).toMatchObject({
+      state: "idle",
+      completedCoverageRevision: 3,
+    })
+  })
+
   test("shares geometry with the snapshot instead of copying it", async () => {
     const source = activity("one")
     let seen: ParsedActivity[] = []

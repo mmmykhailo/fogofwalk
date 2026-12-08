@@ -104,6 +104,13 @@ export interface UniqueDistanceProjection {
   getStatus(): UniqueDistanceProjectionStatus
   subscribe(listener: StatusListener): () => void
   schedule(snapshot: LibrarySnapshot): void
+  /**
+   * Hold scheduled work until the returned function is called. A writer that
+   * commits many revisions in a row (a sync storing batches) would otherwise
+   * start one whole-library computation per commit and discard most of them.
+   * The newest scheduled snapshot runs once on release.
+   */
+  pause(): () => void
   waitForIdle(): Promise<void>
 }
 
@@ -138,6 +145,7 @@ export function createUniqueDistanceProjection(
   const stored = new WeakMap<object, number>()
   let pending: LibrarySnapshot | null = null
   let pendingSource: readonly ParsedActivity[] = []
+  let pauses = 0
   let running: Promise<void> | null = null
   let status: UniqueDistanceProjectionStatus = {
     state: "idle",
@@ -180,7 +188,7 @@ export function createUniqueDistanceProjection(
   }
 
   async function drain(): Promise<void> {
-    while (pending) {
+    while (pending && pauses === 0) {
       const snapshot = pending
       const source = pendingSource
       pending = null
@@ -303,10 +311,10 @@ export function createUniqueDistanceProjection(
   }
 
   function startDrain(): void {
-    if (running || !pending) return
+    if (running || !pending || pauses > 0) return
     running = drain().finally(() => {
       running = null
-      if (pending) {
+      if (pending && pauses === 0) {
         status = {
           ...status,
           queuedCoverageRevision: pending.coverageRevision,
@@ -318,7 +326,7 @@ export function createUniqueDistanceProjection(
           ...status,
           state: status.state === "failed" ? "failed" : "idle",
           activeCoverageRevision: null,
-          queuedCoverageRevision: null,
+          queuedCoverageRevision: pending?.coverageRevision ?? null,
         }
         emitStatus()
       }
@@ -348,9 +356,20 @@ export function createUniqueDistanceProjection(
     startDrain()
   }
 
+  function pause(): () => void {
+    pauses++
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      pauses--
+      startDrain()
+    }
+  }
+
   async function waitForIdle(): Promise<void> {
     while (running) await running
   }
 
-  return { getStatus, subscribe, schedule, waitForIdle }
+  return { getStatus, subscribe, schedule, pause, waitForIdle }
 }
