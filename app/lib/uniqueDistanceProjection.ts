@@ -1,7 +1,7 @@
 import type { ParsedActivity } from "~/types/activities"
 import type { LibrarySnapshot } from "~/lib/activities/libraryEvents"
 import {
-  areUniqueDistancesCurrent,
+  currentUniqueDistances,
   loadUniqueDistanceState,
   saveUniqueDistances,
   type SaveUniqueDistancesOptions,
@@ -40,14 +40,16 @@ export interface UniqueDistanceProjectionDependencies {
     options: SaveUniqueDistancesOptions
   ) => Promise<UniqueDistanceSaveResult>
   /**
-   * Whether durable values already match this exact library coverage. When
-   * they do the projection is skipped: recomputing and rewriting every stored
-   * activity on each app start is a large, pointless allocation burst.
+   * The stored values, by activity id, when they already cover this exact
+   * library coverage; otherwise null. With them the projection is skipped:
+   * recomputing and rewriting every stored activity on each app start is a
+   * large, pointless allocation burst. They are returned, not just confirmed,
+   * because the snapshot may predate them (another tab stored them).
    */
-  isCurrent?: (
+  loadCurrent?: (
     activities: ParsedActivity[],
     coverageRevision: number
-  ) => Promise<boolean>
+  ) => Promise<Map<string, number> | null>
 }
 
 type StatusListener = (status: UniqueDistanceProjectionStatus) => void
@@ -117,12 +119,12 @@ export function createUniqueDistanceProjection(
     dependencies.save ??
     ((activities: ParsedActivity[], options: SaveUniqueDistancesOptions) =>
       saveUniqueDistances(activities, options))
-  const isCurrent =
-    dependencies.isCurrent ??
+  const loadCurrent =
+    dependencies.loadCurrent ??
     (dependencies.compute || dependencies.save
-      ? async () => false
+      ? async () => null
       : async (activities: ParsedActivity[], coverageRevision: number) =>
-          areUniqueDistancesCurrent(
+          currentUniqueDistances(
             activities,
             await loadUniqueDistanceState(),
             coverageRevision
@@ -192,11 +194,25 @@ export function createUniqueDistanceProjection(
       emitStatus()
 
       try {
-        const alreadyCurrent = await isCurrent(
+        const current = await loadCurrent(
           snapshot.activities as ParsedActivity[],
           snapshot.coverageRevision
-        ).catch(() => false)
-        if (alreadyCurrent) {
+        ).catch(() => null)
+        if (current) {
+          // Publish what storage holds, not what this snapshot was loaded
+          // with: the two differ when another tab stored the values.
+          const activities = snapshot.activities.map((activity, index) => {
+            const value = current.get(activity.id)
+            if (value === undefined) return activity
+            const stats = source[index]?.stats
+            if (stats) stored.set(stats, value)
+            return value === activity.stats.uniqueDistanceKm
+              ? activity
+              : {
+                  ...activity,
+                  stats: { ...activity.stats, uniqueDistanceKm: value },
+                }
+          })
           status = {
             ...status,
             completedCoverageRevision: snapshot.coverageRevision,
@@ -205,7 +221,7 @@ export function createUniqueDistanceProjection(
           try {
             events.onComplete?.({
               coverageRevision: snapshot.coverageRevision,
-              activities: snapshot.activities as ParsedActivity[],
+              activities,
             })
           } catch {
             // A render projection consumer cannot invalidate durable values.

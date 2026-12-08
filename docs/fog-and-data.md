@@ -241,10 +241,14 @@ these properties when touching imports, workers, or map rendering:
   `stats` object, which a storing commit always replaces), not against the
   snapshot.
 - **Unique distance is not redone on every start.** The projection asks
-  `areUniqueDistancesCurrent()` first and skips compute and save when the
-  stored marker matches the coverage revision and activity ids. When it does
-  run, it passes `changedActivityIds` so `saveUniqueDistances` rewrites only
-  records whose value moved, not every activity with its geometry.
+  `currentUniqueDistances()` first and skips compute and save when the
+  stored marker matches the coverage revision and activity ids. The marker
+  carries the values themselves (`distancesKm`), and the skip publishes those,
+  not the snapshot's: a tab whose snapshot was loaded before another tab
+  stored them would otherwise show stale numbers as final, and reading them
+  back from the activities store would load every route. When the projection
+  does run, it passes `changedActivityIds` so `saveUniqueDistances` rewrites
+  only records whose value moved, not every activity with its geometry.
 - **Stationary fixes keep the fog cacheable.** A lone fix, or a run coalesced
   to one point, has no segment to buffer and is still left out of the fog,
   but it is reported as the informational `dropped_single_point` instead of

@@ -1,7 +1,10 @@
 import { describe, expect, test } from "bun:test"
 import type { ParsedActivity } from "~/types/activities"
 import type { LibrarySnapshot } from "~/lib/activities/libraryEvents"
-import { areUniqueDistancesCurrent } from "~/lib/storage"
+import {
+  areUniqueDistancesCurrent,
+  currentUniqueDistances,
+} from "~/lib/storage"
 import {
   createUniqueDistanceProjection,
   type UniqueDistanceProjectionStatus,
@@ -58,9 +61,10 @@ describe("UniqueDistanceProjection", () => {
   test("keys the projection marker by revision and activity identity", () => {
     const activities = [activity("one"), activity("two")]
     const state = {
-      version: 3,
+      version: 4,
       coverageRevision: 12,
       activityIds: ["two", "one"],
+      distancesKm: { one: 0.4, two: 1 },
     }
 
     expect(areUniqueDistancesCurrent(activities, state, 12)).toBe(true)
@@ -72,6 +76,21 @@ describe("UniqueDistanceProjection", () => {
         12
       )
     ).toBe(false)
+    // A marker that cannot say what the values are does not let anyone skip.
+    expect(
+      areUniqueDistancesCurrent(
+        activities,
+        { ...state, distancesKm: { one: 0.4 } },
+        12
+      )
+    ).toBe(false)
+    expect(currentUniqueDistances(activities, state, 12)).toEqual(
+      new Map([
+        ["one", 0.4],
+        ["two", 1],
+      ])
+    )
+    expect(currentUniqueDistances(activities, state, 11)).toBeNull()
   })
 
   test("coalesces newer revisions and saves only the newest result", async () => {
@@ -216,6 +235,7 @@ describe("UniqueDistanceProjection durable-state reuse", () => {
     let computed = 0
     let saved = 0
     const completed: number[] = []
+    const published: number[][] = []
     const projection = createUniqueDistanceProjection(
       {
         compute: async () => {
@@ -229,9 +249,21 @@ describe("UniqueDistanceProjection durable-state reuse", () => {
             coverageRevision: options.coverageRevision!,
           }
         },
-        isCurrent: async (_, coverageRevision) => coverageRevision === 7,
+        // Another tab stored these after this tab loaded "one" as 1.
+        loadCurrent: async (_, coverageRevision) =>
+          coverageRevision === 7
+            ? new Map([
+                ["one", 0.4],
+                ["two", 1],
+              ])
+            : null,
       },
-      { onComplete: ({ coverageRevision }) => completed.push(coverageRevision) }
+      {
+        onComplete: ({ coverageRevision, activities }) => {
+          completed.push(coverageRevision)
+          published.push(activities.map(({ stats }) => stats.uniqueDistanceKm))
+        },
+      }
     )
 
     projection.schedule(snapshot(7, [activity("one"), activity("two")]))
@@ -240,6 +272,8 @@ describe("UniqueDistanceProjection durable-state reuse", () => {
     expect(computed).toBe(0)
     expect(saved).toBe(0)
     expect(completed).toEqual([7])
+    // The stored values are shown, not the ones the snapshot was loaded with.
+    expect(published).toEqual([[0.4, 1]])
     expect(projection.getStatus()).toMatchObject({
       state: "idle",
       completedCoverageRevision: 7,

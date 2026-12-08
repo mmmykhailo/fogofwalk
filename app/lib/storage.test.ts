@@ -20,6 +20,9 @@ import {
   loadActivitySummaries,
   migrateStoredActivity,
   saveActivities,
+  currentUniqueDistances,
+  loadUniqueDistanceState,
+  saveUniqueDistances,
   type StoredActivity,
 } from "./storage"
 import { createIndexedDbActivityLibraryRepository } from "./activities/repository"
@@ -479,6 +482,32 @@ describe("activity summary storage recovery", () => {
     expect([
       ...fakeIndexedDb.database!.raw("activity-summaries").keys(),
     ]).toHaveLength(4)
+  })
+
+  test("stores the unique distances in the marker so a reader need not load geometry", async () => {
+    const first = activity("first", 100)
+    const second = activity("second", 200)
+    await saveActivities([first, second])
+    const projected = [
+      { ...first, stats: { ...first.stats, uniqueDistanceKm: 0.4 } },
+      second,
+    ]
+    await expect(
+      saveUniqueDistances(projected, { changedActivityIds: ["first"] })
+    ).resolves.toMatchObject({ status: "saved" })
+    fakeIndexedDb.database!.resetMetrics()
+
+    const state = await loadUniqueDistanceState()
+    // A tab still holding the records it loaded earlier gets stored values.
+    expect(
+      currentUniqueDistances([first, second], state, state!.coverageRevision)
+    ).toEqual(
+      new Map([
+        ["first", 0.4],
+        ["second", 1],
+      ])
+    )
+    expect(fakeIndexedDb.database!.metrics.activityGetAll).toBe(0)
   })
 
   test("falls back to stored activities when another writer moved the revision", async () => {
