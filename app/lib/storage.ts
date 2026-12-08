@@ -1124,6 +1124,18 @@ export interface SyncState {
    * twice, which silently re-deletes a file the user just re-imported.
    */
   appliedTombstones?: Record<string, number>
+  /**
+   * Hashes downloaded from the server in a manifest page whose cursor has not
+   * been committed yet.
+   *
+   * Downloads are stored in batches before the page ends. If the page is then
+   * interrupted, the replay finds these activities locally; without this
+   * record a tombstone for one of them would look like a deliberate local
+   * re-import and the activity would be uploaded back. `serverHashes` cannot
+   * carry this, because it is ignored on a cursor-zero walk. Cleared when the
+   * cursor advances.
+   */
+  receivedHashes?: string[]
   /** Independent incremental-manifest cursor for saved points. */
   savedPointsCursor?: number
   /** Known remote saved-point ids; retained across incremental windows. */

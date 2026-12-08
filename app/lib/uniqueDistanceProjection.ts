@@ -128,7 +128,14 @@ export function createUniqueDistanceProjection(
             coverageRevision
           ))
   const listeners = new Set<StatusListener>()
+  // The value last stored for a record, keyed by its `stats` object. The
+  // library snapshot is not rewritten when this projection saves, so a record
+  // that no commit has replaced still shows the value it was loaded with. A
+  // commit that stores a record gives it a new `stats` object, and then the
+  // record's own value is what storage holds.
+  const stored = new WeakMap<object, number>()
   let pending: LibrarySnapshot | null = null
+  let pendingSource: readonly ParsedActivity[] = []
   let running: Promise<void> | null = null
   let status: UniqueDistanceProjectionStatus = {
     state: "idle",
@@ -173,7 +180,9 @@ export function createUniqueDistanceProjection(
   async function drain(): Promise<void> {
     while (pending) {
       const snapshot = pending
+      const source = pendingSource
       pending = null
+      pendingSource = []
       status = {
         ...status,
         state: "running",
@@ -230,11 +239,16 @@ export function createUniqueDistanceProjection(
         }))
         // Persist only records whose value moved. The marker still covers
         // every activity, so an unchanged library writes no geometry at all.
+        const storedValue = (index: number): number | undefined => {
+          const stats = source[index]?.stats
+          return stats && stored.has(stats)
+            ? stored.get(stats)
+            : snapshot.activities[index]!.stats.uniqueDistanceKm
+        }
         const changedActivityIds = projected
           .filter(
             (activity, index) =>
-              activity.stats.uniqueDistanceKm !==
-              snapshot.activities[index]!.stats.uniqueDistanceKm
+              activity.stats.uniqueDistanceKm !== storedValue(index)
           )
           .map((activity) => activity.id)
         const result = await save(projected, {
@@ -245,6 +259,10 @@ export function createUniqueDistanceProjection(
         if (result.status !== "saved") {
           fail(snapshot.coverageRevision, errorFromSaveResult(result))
           continue
+        }
+        for (const [index, activity] of projected.entries()) {
+          const stats = source[index]?.stats
+          if (stats) stored.set(stats, activity.stats.uniqueDistanceKm)
         }
         status = {
           ...status,
@@ -304,6 +322,7 @@ export function createUniqueDistanceProjection(
     )
       return
     pending = cloneSnapshot(snapshot)
+    pendingSource = snapshot.activities
     status = {
       ...status,
       queuedCoverageRevision: snapshot.coverageRevision,

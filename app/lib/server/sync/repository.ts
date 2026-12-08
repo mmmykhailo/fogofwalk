@@ -281,6 +281,7 @@ function isSyncState(value: unknown): value is SyncState {
     candidate.lastSyncAt >= 0 &&
     isStringArray(candidate.serverHashes) &&
     isStringArray(candidate.ignoredHashes ?? []) &&
+    isStringArray(candidate.receivedHashes ?? []) &&
     isTombstoneMap(candidate.appliedTombstones) &&
     (candidate.savedPointsCursor === undefined ||
       (typeof candidate.savedPointsCursor === "number" &&

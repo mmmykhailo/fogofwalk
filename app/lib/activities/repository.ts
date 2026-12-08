@@ -49,10 +49,17 @@ interface StoredLibraryMeta {
 export interface ActivityLibraryRepository {
   load(): Promise<LibrarySnapshot>
   loadSummarySnapshot(): Promise<LibrarySummarySnapshot>
+  /**
+   * `base` is the caller's canonical snapshot at `expectedRevision`. When it
+   * is given, the repository checks the stored revision and applies the
+   * command to `base` instead of reading every stored activity back: a commit
+   * then costs its own delta, not the whole library.
+   */
   commit(
     command: LibraryCommand,
     expectedRevision: number,
-    options?: ActivityLibraryCommitOptions
+    options?: ActivityLibraryCommitOptions,
+    base?: LibrarySnapshot
   ): Promise<LibraryCommit>
   commitMetadata(
     command: Extract<LibraryCommand, { type: "updateMetadata" }>,
@@ -762,7 +769,8 @@ export function createIndexedDbActivityLibraryRepository(): IndexedDbActivityLib
   async function commit(
     command: LibraryCommand,
     expectedRevision: number,
-    options: ActivityLibraryCommitOptions = {}
+    options: ActivityLibraryCommitOptions = {},
+    base?: LibrarySnapshot
   ): Promise<LibraryCommit> {
     const db = await openStorageDatabase()
     if (!db) {
@@ -788,9 +796,19 @@ export function createIndexedDbActivityLibraryRepository(): IndexedDbActivityLib
       const outboxStore = hasOutbox
         ? transaction.objectStore("sync-outbox")
         : null
+      // The stored revision is checked inside this write transaction, so a
+      // base at that revision is exactly what the stores hold: every commit
+      // from any tab moves the revision. Reading the whole library back here
+      // made each commit cost a full copy of it, and a batched sync download
+      // makes many commits. Without a matching base the stores are read.
+      const useBase = base !== undefined && base.revision === expectedRevision
       const [activities, summaries, rawMeta] = await Promise.all([
-        requestResult<StoredActivity[]>(activityStore.getAll()),
-        requestResult<ActivitySummary[]>(summaryStore.getAll()),
+        useBase
+          ? null
+          : requestResult<StoredActivity[]>(activityStore.getAll()),
+        useBase
+          ? null
+          : requestResult<ActivitySummary[]>(summaryStore.getAll()),
         requestResult<StoredLibraryMeta | undefined>(
           metaStore.get(LIBRARY_META_KEY)
         ),
@@ -804,11 +822,18 @@ export function createIndexedDbActivityLibraryRepository(): IndexedDbActivityLib
         )
       }
 
-      const current = immutableSnapshot(
-        meta.revision,
-        meta.coverageRevision,
-        overlayActivitySummaries(activities, summaries)
-      )
+      const current: LibrarySnapshot =
+        activities && summaries
+          ? immutableSnapshot(
+              meta.revision,
+              meta.coverageRevision,
+              overlayActivitySummaries(activities, summaries)
+            )
+          : {
+              revision: meta.revision,
+              coverageRevision: meta.coverageRevision,
+              activities: base!.activities,
+            }
       const result = applyLibraryCommand(current, command)
       for (const activity of result.change.added) {
         activityStore.put(activity)

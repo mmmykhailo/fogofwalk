@@ -687,7 +687,7 @@ export function createActivityLibrary(
         attempt++
         const base = snapshot!
         const commit = await withWriteLock(() =>
-          repository.commit(command, base.revision, options)
+          repository.commit(command, base.revision, options, base)
         ).catch(async (error: unknown) => {
           if (!isActivityLibraryConflictError(error) || attempt >= 2) {
             throw error

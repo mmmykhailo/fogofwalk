@@ -61,6 +61,7 @@ function state(overrides: Partial<SyncPlannerState> = {}): SyncPlannerState {
     serverHashes: overrides.serverHashes ?? [],
     ignoredHashes: overrides.ignoredHashes,
     appliedTombstones: overrides.appliedTombstones,
+    receivedHashes: overrides.receivedHashes,
   }
 }
 
@@ -320,6 +321,39 @@ describe("activity sync planner", () => {
     expect(
       result.intents.some((intent) => intent.type === "apply-remote-tombstone")
     ).toBe(false)
+  })
+
+  test("a tombstone deletes a copy this device downloaded in an unfinished page", () => {
+    // Batches are stored before the page's cursor is. After an interruption
+    // the replay finds the activity locally; it came from the server, so a
+    // deletion made elsewhere in the meantime must win.
+    for (const cursor of [0, 10]) {
+      const result = plan(
+        [local(HASH_A, { id: "downloaded" })],
+        state({
+          cursor,
+          serverHashes: [HASH_A],
+          receivedHashes: [HASH_A],
+          // Even a tombstone this device has already seen.
+          ...(cursor > 0 ? { appliedTombstones: { [HASH_A]: 11 } } : {}),
+        }),
+        window({
+          since: cursor,
+          cursor: 11,
+          deletions: [tombstone(HASH_A, 11)],
+        })
+      )
+
+      expect(result.intents).toMatchObject([
+        {
+          type: "apply-remote-tombstone",
+          contentHash: HASH_A,
+          localId: "downloaded",
+          deletedAt: 11,
+        },
+      ])
+      expect(result.nextState.serverHashes).toEqual([])
+    }
   })
 
   test("from-scratch tombstones never delete a local activity", () => {

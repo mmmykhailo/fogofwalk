@@ -273,6 +273,37 @@ describe("UniqueDistanceProjection durable-state reuse", () => {
     expect(changed).toEqual([["moved"]])
   })
 
+  test("compares against the value it last stored, not a snapshot that predates it", async () => {
+    const changed: (readonly string[] | undefined)[] = []
+    let value = 0.25
+    const projection = createUniqueDistanceProjection({
+      compute: async () => new Map([["one", value]]),
+      save: async (_, options) => {
+        changed.push(options.changedActivityIds)
+        return { status: "saved", coverageRevision: options.coverageRevision! }
+      },
+    })
+    // The library keeps handing out this same record: saving a projected
+    // value does not rewrite its snapshot, which still says 1.
+    const record = activity("one")
+
+    projection.schedule(snapshot(1, [record]))
+    await projection.waitForIdle()
+    // Storage now holds 0.25. Going back to 1 is a change even though it
+    // matches the record in memory.
+    value = 1
+    projection.schedule(snapshot(2, [record]))
+    await projection.waitForIdle()
+    // And 1 again is not.
+    projection.schedule(snapshot(3, [record]))
+    await projection.waitForIdle()
+    // A commit that stores the record replaces it, so its own value counts.
+    projection.schedule(snapshot(4, [activity("one")]))
+    await projection.waitForIdle()
+
+    expect(changed).toEqual([["one"], ["one"], [], []])
+  })
+
   test("shares geometry with the snapshot instead of copying it", async () => {
     const source = activity("one")
     let seen: ParsedActivity[] = []

@@ -226,6 +226,20 @@ these properties when touching imports, workers, or map rendering:
   hundred routes each copy costs seconds of main-thread time and hundreds of
   megabytes, and sync used to make one per uploaded activity. Change a record
   by replacing it with a spread copy, never in place.
+- **A commit costs its delta, not the library.** `ActivityLibrary.dispatch`
+  passes its snapshot to `repository.commit()` as `base`. The IndexedDB
+  repository checks `library-meta` inside the write transaction and, when the
+  stored revision is the base's, applies the command to the base instead of
+  `getAll()` on the activities store. Every library write from any tab moves
+  that revision, so a matching base is what the stores hold; on a mismatch
+  the commit conflicts and the library reloads as before. Keep it that way:
+  never write the `activities` store outside a revisioned commit. The one
+  exception is `saveUniqueDistances`, which changes only
+  `stats.uniqueDistanceKm` and does not move the revision, so the snapshot in
+  memory can lag storage for that field. The projection therefore compares
+  against the value it last stored for a record (keyed by the record's
+  `stats` object, which a storing commit always replaces), not against the
+  snapshot.
 - **Unique distance is not redone on every start.** The projection asks
   `areUniqueDistancesCurrent()` first and skips compute and save when the
   stored marker matches the coverage revision and activity ids. When it does
@@ -252,6 +266,13 @@ these properties when touching imports, workers, or map rendering:
   does not report pending work forever. A batch that cannot be stored aborts
   the run; it must never be recorded as one failed effect, or the cursor
   could advance past activities that were not saved.
+- **A stored batch is recorded as the server's.** With each batch the
+  executor also writes the downloaded hashes to `SyncState.receivedHashes`
+  (and `serverHashes`). On a replay those activities are local, and the
+  planner treats a local copy with a tombstone as a deliberate re-import to
+  upload back; `serverHashes` cannot prevent that because a cursor-zero walk
+  ignores it. A hash in `receivedHashes` makes the planner apply the
+  tombstone instead. The list is dropped when the cursor advances.
 - `saveUniqueDistances` intentionally stays one atomic transaction: chunking it
   would break its coverage-revision check.
 

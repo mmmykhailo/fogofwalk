@@ -33,6 +33,11 @@ export interface SyncPlannerState {
   readonly serverHashes: readonly string[]
   readonly ignoredHashes?: readonly string[]
   readonly appliedTombstones?: Readonly<Record<string, number>>
+  /**
+   * Hashes this device downloaded during a page that has not been committed.
+   * A local copy of one is the server's copy, never a local re-import.
+   */
+  readonly receivedHashes?: readonly string[]
 }
 
 /** A manifest response together with the cursor it was requested from. */
@@ -495,6 +500,7 @@ export function planActivitySync(input: SyncPlannerInput): SyncPlan {
   )
   const candidateServerHashes = new Set(baseKnownServerHashes)
   const ignoredHashes = new Set(sortedUnique(state.ignoredHashes))
+  const receivedHashes = new Set(sortedUnique(state.receivedHashes))
   const appliedTombstoneMemory = new Map<string, number>(
     Object.entries(state.appliedTombstones ?? {})
   )
@@ -577,6 +583,26 @@ export function planActivitySync(input: SyncPlannerInput): SyncPlan {
       const appliedAt = appliedTombstoneMemory.get(contentHash)
       const isFresh =
         appliedAt === undefined || remoteTombstone.deletedAt > appliedAt
+
+      // This copy arrived from the server earlier in an interrupted page and
+      // was deleted remotely before the page could be replayed. It is not a
+      // local re-import, so the deletion applies; without this branch both
+      // paths below would upload it back and undo the deletion.
+      if (
+        local &&
+        receivedHashes.has(contentHash) &&
+        !ignoredHashes.has(contentHash)
+      ) {
+        intents.push({
+          type: "apply-remote-tombstone",
+          intentId: makeIntentId("apply-remote-tombstone", contentHash),
+          contentHash,
+          localId: local.id,
+          deletedAt: remoteTombstone.deletedAt,
+          reason: "fresh-tombstone",
+        })
+        continue
+      }
 
       if (fromScratch) {
         // A cursor-zero walk has no prior shared history. Its tombstone is

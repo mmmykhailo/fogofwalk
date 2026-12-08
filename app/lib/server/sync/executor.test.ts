@@ -761,6 +761,82 @@ describe("ActivitySyncExecutor batched downloads", () => {
     })
   })
 
+  test("does not upload back an activity deleted elsewhere after an interrupted page stored it", async () => {
+    const library = createActivityLibrary(
+      createMemoryActivityLibraryRepository([])
+    )
+    const repository = createMemorySyncRepository({})
+    const controller = new AbortController()
+
+    await createActivitySyncExecutor({
+      repository,
+      library,
+      transport: transportFor(onePage(), {
+        download: async (contentHash) => {
+          if (contentHash === HASHES[3]) {
+            controller.abort()
+            throw controller.signal.reason
+          }
+          return payload()
+        },
+      }),
+      owner: "first-run",
+      random: () => 0,
+      signal: controller.signal,
+      downloadCommitActivities: 2,
+    })
+      .run()
+      .catch(() => undefined)
+
+    // The stored batch is on record as the server's, with the cursor still 0.
+    expect(await repository.loadState()).toMatchObject({
+      cursor: 0,
+      receivedHashes: [HASHES[0], HASHES[1]],
+    })
+
+    // Another device deletes the first activity before this one retries.
+    const uploads: string[] = []
+    const resumed = await createActivitySyncExecutor({
+      repository,
+      library,
+      transport: transportFor(
+        new Map<number, ManifestPage>([
+          [
+            0,
+            {
+              activities: HASHES.slice(1).map((hash) => meta(hash)),
+              deletions: [{ contentHash: HASHES[0]!, deletedAt: 8 }],
+              cursor: 9,
+              hasMore: false,
+            },
+          ],
+        ]),
+        {
+          upload: async (value) => {
+            uploads.push(value.contentHash ?? "")
+          },
+        }
+      ),
+      owner: "second-run",
+      random: () => 0,
+      now: () => Date.now() + 10 * 60_000,
+      downloadCommitActivities: 2,
+    }).run()
+
+    expect(uploads).toEqual([])
+    expect(resumed.failures).toEqual([])
+    expect(
+      library
+        .getSnapshot()
+        .activities.map(({ contentHash }) => contentHash)
+        .sort()
+    ).toEqual(HASHES.slice(1))
+    expect(resumed.state.cursor).toBe(9)
+    // The record only covers an unfinished page.
+    expect(resumed.state.receivedHashes).toBeUndefined()
+    expect(resumed.state.serverHashes).toEqual(HASHES.slice(1))
+  })
+
   test("retires only stale planned rows, never device-originated ones", async () => {
     const local = activity("local-a", "9".repeat(64))
     const library = createActivityLibrary(

@@ -646,8 +646,14 @@ function stateAfterPage(
     !requiredFailed &&
     isCursorIntentReady(plan.cursor, [...completedIntentIds])
   const cursor = canAdvance ? plan.nextState.cursor : base.cursor
+  // Once the cursor has moved past the page, its downloads are ordinary
+  // server-known activities and the in-flight record has done its job.
+  const { receivedHashes, ...rest } = base
   return {
-    ...base,
+    ...rest,
+    ...(cursor === base.cursor && receivedHashes?.length
+      ? { receivedHashes }
+      : {}),
     cursor,
     lastSyncAt: !requiredFailed && !pageHasMore ? now : base.lastSyncAt,
     serverHashes: [...serverHashes].sort(),
@@ -729,8 +735,8 @@ export function createActivitySyncExecutor(
     const failures: SyncEffectFailure[] = []
 
     // Remote geometry becomes durable as soon as a batch is ready. The cursor
-    // and outbox completions still wait for the end of the page, so a crash
-    // mid-page replays the manifest and finds these activities already local.
+    // still waits for the end of the page, so a crash mid-page replays the
+    // manifest and finds these activities already local.
     const commitRemoteChanges: RemoteChangeFlush = async (
       changes,
       completions
@@ -748,14 +754,38 @@ export function createActivitySyncExecutor(
       updatedCount += commit.change.updated.length
       addedActivities.push(...commit.change.added)
       deletedIds.push(...commit.change.removed.map((activity) => activity.id))
-      if (completions.length === 0) return
+
+      // Record where this geometry came from before anything else can
+      // interrupt the page. A replay finds these activities locally, and a
+      // local copy with a tombstone otherwise reads as a deliberate re-import
+      // and is uploaded back, undoing a deletion made on another device.
+      const received = new Set(state.receivedHashes ?? [])
+      const known = new Set(state.serverHashes)
+      for (const change of changes) {
+        const hash =
+          change.type === "upsert" ? change.activity.contentHash : undefined
+        if (!hash) continue
+        received.add(hash)
+        known.add(hash)
+      }
+      const batchState: SyncState = {
+        ...state,
+        serverHashes: [...known].sort(),
+        ...(received.size > 0 ? { receivedHashes: [...received].sort() } : {}),
+      }
+      if (
+        completions.length === 0 &&
+        received.size === (state.receivedHashes?.length ?? 0)
+      ) {
+        return
+      }
       // The batch's outbox rows are finished the moment its geometry is
       // stored. Leaving them for the end of the page would strand them if the
       // page is interrupted: the commit above moved the library revision,
       // which is part of every effect key, so a replay enqueues new rows and
       // never revisits these. The cursor itself is unchanged here.
       const committed = await options.repository.commitStateAndOutbox({
-        state,
+        state: batchState,
         complete: completions,
       })
       if (!committed) {
@@ -763,6 +793,7 @@ export function createActivitySyncExecutor(
           "The sync lease changed before a downloaded batch was committed."
         )
       }
+      state = batchState
     }
 
     const localResult = await executeLocalOutbox()
