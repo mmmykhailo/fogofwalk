@@ -1,5 +1,5 @@
 import buffer from "@turf/buffer"
-import { lineString, point } from "@turf/helpers"
+import { lineString } from "@turf/helpers"
 import type { Feature, MultiPolygon, Polygon } from "geojson"
 import type { FogWorkerActivity } from "~/types/activities"
 import { sanitizeFogInput, type FogInputWarning } from "./input"
@@ -56,12 +56,10 @@ export function bufferFogActivity(
 
   for (const path of input.paths) {
     try {
-      // The sanitizer emits a one-point path for a lone or stationary fix.
-      const result = buffer(
-        path.length === 1 ? point(path[0]!) : lineString(path),
-        radiusMeters,
-        { units: "meters", steps }
-      )
+      const result = buffer(lineString(path), radiusMeters, {
+        units: "meters",
+        steps,
+      })
       if (result) masks.push(result as FogMask)
     } catch (error) {
       return {

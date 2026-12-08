@@ -232,10 +232,12 @@ these properties when touching imports, workers, or map rendering:
   run, it passes `changedActivityIds` so `saveUniqueDistances` rewrites only
   records whose value moved, not every activity with its geometry.
 - **Stationary fixes keep the fog cacheable.** A lone fix, or a run coalesced
-  to one point, is emitted by the sanitizer as a one-point path and buffered
-  as a disc. Dropping it counted as reduced coverage, which made every
-  snapshot of an ordinary library `partial`, never cached, and rebuilt from
-  scratch on each launch.
+  to one point, has no segment to buffer and is still left out of the fog,
+  but it is reported as the informational `dropped_single_point` instead of
+  the coverage-reduced `dropped_path`. Counting it as reduced coverage made
+  every snapshot of an ordinary library `partial`, never cached, and rebuilt
+  from scratch on each launch. `dropped_path` now means only a malformed
+  (non-array) path.
 - **Sync downloads are committed in batches.** A manifest page holds up to
   `SYNC_PAGE_SIZE` activities. The executor hands downloaded geometry to the
   library every `DEFAULT_DOWNLOAD_COMMIT_ACTIVITIES` activities or

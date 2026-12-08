@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import type { CanonicalActivity, ParsedActivity } from "~shared/activities"
+import { fogDiagnosticSeverity } from "../diagnostics"
 import {
   FOG_INPUT_DEFAULTS,
   sanitizeFogInput,
@@ -115,9 +116,7 @@ describe("fog input sanitizer", () => {
     )
 
     expect(result.rejected).toBe(false)
-    // The lone fix before the bad point is still a visited location.
     expect(result.paths).toEqual([
-      [[14, 50]],
       [
         [14.01, 50],
         [14.02, 50],
@@ -125,10 +124,11 @@ describe("fog input sanitizer", () => {
     ])
     expect(result.warnings.map(({ code }) => code)).toEqual([
       "dropped_invalid_point",
+      "dropped_single_point",
     ])
   })
 
-  test("keeps a stationary run as a one-point path instead of dropping it", () => {
+  test("reports a stationary run as informational, not as reduced coverage", () => {
     const result = sanitizeFogInput(
       geometry(
         [
@@ -150,12 +150,19 @@ describe("fog input sanitizer", () => {
     )
 
     expect(result.rejected).toBe(false)
-    expect(result.paths[0]).toEqual([[14, 50]])
-    expect(result.pathTimestamps?.[0]).toEqual([1_000])
-    expect(result.paths).toHaveLength(2)
-    // Nothing was lost, so the run must not be reported as reduced coverage:
-    // that would make every snapshot partial and never cacheable.
+    expect(result.paths).toEqual([
+      [
+        [14.01, 50],
+        [14.02, 50],
+      ],
+    ])
+    expect(result.pathTimestamps).toEqual([[4_000, 5_000]])
+    // `dropped_path` is a coverage-reduced code: using it here would make
+    // every snapshot partial and never cacheable.
     expect(result.warningCounts.dropped_path).toBeUndefined()
+    expect(result.warningCounts.dropped_single_point).toBe(1)
+    expect(fogDiagnosticSeverity("dropped_single_point")).toBe("info")
+    expect(fogDiagnosticSeverity("dropped_path")).toBe("coverage_reduced")
   })
 
   test("coalesces exact and near duplicates while retaining the first timestamp", () => {
@@ -335,7 +342,7 @@ describe("fog input sanitizer", () => {
   })
 
   test("rejects unusable geometry and misaligned timestamps", () => {
-    expect(sanitizeFogInput(geometry([[[Number.NaN, 50]]]))).toMatchObject({
+    expect(sanitizeFogInput(geometry([[[14, 50]]]))).toMatchObject({
       rejected: true,
       reason: "no_usable_paths",
     })
