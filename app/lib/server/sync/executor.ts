@@ -18,7 +18,9 @@ import {
   type SyncOutboxItemInput,
   type SyncOutboxOperation,
   type SyncRepository,
+  withReceivedHashes,
 } from "./repository"
+import type { LibraryCommitCompanion } from "~/lib/activities/repository"
 import {
   hasLocalActivityEffectSource,
   type LocalActivityDeletePayload,
@@ -59,7 +61,10 @@ export interface ActivityLibraryPort {
   initializeSummarySnapshot(): Promise<LibrarySummarySnapshot>
   getSnapshot(): LibrarySnapshot
   getSummarySnapshot(): LibrarySummarySnapshot
-  dispatch(command: LibraryCommand): Promise<LibraryCommit>
+  dispatch(
+    command: LibraryCommand,
+    options?: { companion?: LibraryCommitCompanion }
+  ): Promise<LibraryCommit>
   dispatchMetadata(
     command: Extract<LibraryCommand, { type: "updateMetadata" }>
   ): Promise<LibraryMetadataCommit>
@@ -689,10 +694,13 @@ function stateAfterPage(
   // only planned). A copy that appears afterwards is the user's own
   // re-import, not the server's, and must be uploaded, not deleted.
   const { receivedHashes, ...rest } = base
+  // A tombstone that lost to a newer activity record settles nothing: that
+  // hash is live on the server and its copy here is still the server's.
+  const live = new Set(plan.nextState.serverHashes)
   const settled = new Set(
     deletions
       .map((tombstone) => tombstone.contentHash)
-      .filter((hash) => !unfinishedDeletions.has(hash))
+      .filter((hash) => !unfinishedDeletions.has(hash) && !live.has(hash))
   )
   const stillReceived =
     cursor === base.cursor
@@ -823,11 +831,32 @@ export function createActivitySyncExecutor(
       await options.library.initialize()
       throwIfSyncAborted(signal)
       holdDerivedWork()
-      const commit = await options.library.dispatch({
-        type: "applyRemote",
-        operationId: createUuid(),
-        changes,
-      })
+      // The hashes stored here go on record as received from the server in
+      // the same transaction as the geometry. The cursor still points at the
+      // start of the page, so a replay finds these activities locally; at
+      // cursor zero the planner would otherwise read them as the device's own
+      // (uploading back one that was deleted elsewhere, or overwriting a
+      // rename with its stale metadata). Recorded any earlier, the list would
+      // also name hashes that were only planned, and a file the user imports
+      // themselves would be treated as the server's and deleted.
+      const storedHashes = changes.flatMap((change) =>
+        change.type === "upsert" && change.activity.contentHash
+          ? [change.activity.contentHash]
+          : []
+      )
+      const companion =
+        storedHashes.length > 0
+          ? options.repository.receivedHashesCompanion?.(storedHashes)
+          : undefined
+      const commit = await options.library.dispatch(
+        { type: "applyRemote", operationId: createUuid(), changes },
+        companion ? { companion } : undefined
+      )
+      const recorded = withReceivedHashes(state, storedHashes)
+      // A repository without a companion write gets the record in the state
+      // commit below instead.
+      const recordPending = companion === undefined && recorded !== state
+      state = recorded
       downloadedCount += commit.change.added.length
       updatedCount += commit.change.updated.length
       addedActivities.push(...commit.change.added)
@@ -865,7 +894,9 @@ export function createActivitySyncExecutor(
               appliedTombstones: applied,
             })
           : state
-      if (completions.length === 0 && applied.length === 0) return
+      if (completions.length === 0 && applied.length === 0 && !recordPending) {
+        return
+      }
       // The batch's outbox rows are finished the moment its geometry is
       // stored. Leaving them for the end of the page would strand them if the
       // page is interrupted: the commit above moved the library revision,
@@ -927,37 +958,6 @@ export function createActivitySyncExecutor(
       })
       if (plan.diagnostics.length > 0) {
         throw createSyncExecutorProtocolError(plan.diagnostics[0]!.message)
-      }
-
-      // Record what this page is about to download before any of it is
-      // stored. Batches become durable while the cursor still points at the
-      // start of the page; a replay finds those activities locally, and a
-      // local copy with a tombstone otherwise reads as a deliberate re-import
-      // and is uploaded back, undoing a deletion made on another device. The
-      // record goes first, once per page, because the two stores cannot
-      // share a transaction: a recorded hash with no local copy is inert (the
-      // replay downloads it), a stored copy with no record is exactly that
-      // resurrection.
-      const received = new Set(state.receivedHashes ?? [])
-      for (const intent of plan.intents) {
-        if (intent.type === "download") received.add(intent.contentHash)
-      }
-      if (received.size !== (state.receivedHashes?.length ?? 0)) {
-        const recorded: SyncState = {
-          ...state,
-          receivedHashes: [...received].sort(),
-        }
-        const saved = await options.repository.commitStateAndOutbox({
-          state: recorded,
-          complete: [],
-        })
-        if (!saved) {
-          throw new Error(
-            "The sync lease changed before a page's downloads were recorded."
-          )
-        }
-        state = recorded
-        throwIfSyncAborted(signal)
       }
 
       const pageResult = await executePage(

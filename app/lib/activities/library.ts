@@ -578,6 +578,15 @@ export function createActivityLibrary(
     typeof BroadcastChannel !== "undefined"
   ) {
     channel = new BroadcastChannel(CHANNEL_NAME)
+    // A held notice exists only in memory. If the tab is closed while a sync
+    // is still storing a page, send it on the way out so the other tabs do
+    // not miss every commit made so far.
+    window.addEventListener?.("pagehide", () => {
+      if (!heldBroadcast) return
+      const { revision, coverageRevision } = heldBroadcast
+      heldBroadcast = null
+      channel?.postMessage({ kind: "revision", revision, coverageRevision })
+    })
     channel.onmessage = (event: MessageEvent<unknown>) => {
       const data = event.data
       if (isMetadataBroadcast(data)) {

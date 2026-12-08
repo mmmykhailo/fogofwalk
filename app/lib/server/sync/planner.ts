@@ -715,7 +715,11 @@ export function planActivitySync(input: SyncPlannerInput): SyncPlan {
         continue
       }
 
-      if (fromScratch) {
+      // A cursor-zero walk has no shared history, so local metadata wins.
+      // A copy this device downloaded in an unfinished page is the exception:
+      // it carries the server's own earlier metadata, and uploading that
+      // would undo a rename made on another device since.
+      if (fromScratch && !receivedHashes.has(contentHash)) {
         const conflict: MetadataConflict = {
           kind: "metadata",
           contentHash,

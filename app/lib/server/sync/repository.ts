@@ -1,4 +1,5 @@
 import { openStorageDatabase, type SyncState } from "~/lib/storage"
+import type { LibraryCommitCompanion } from "~/lib/activities/repository"
 
 const SYNC_STATE_ID = "default"
 const ACCOUNT_STATE_PREFIX = "account:"
@@ -113,6 +114,12 @@ export interface SyncRepository {
    * left alone. Returns how many were retired.
    */
   retireOutbox?(ids: readonly string[], now: number): Promise<number>
+  /**
+   * A write for the library commit that stores downloaded activities: it
+   * records their hashes as received from the server (`receivedHashes`, and
+   * `serverHashes`) in that same transaction.
+   */
+  receivedHashesCompanion?(hashes: readonly string[]): LibraryCommitCompanion
   completeOutbox(id: string, leaseId: string): Promise<boolean>
   failOutbox(
     id: string,
@@ -333,6 +340,21 @@ function canClaim(item: SyncOutboxItem, now: number): boolean {
 }
 
 /** Unfinished and not currently owned by a live lease. */
+/** `state` with `hashes` on record as stored here from the server. */
+export function withReceivedHashes(
+  state: SyncState,
+  hashes: readonly string[]
+): SyncState {
+  if (hashes.length === 0) return state
+  return {
+    ...state,
+    serverHashes: [...new Set([...state.serverHashes, ...hashes])].sort(),
+    receivedHashes: [
+      ...new Set([...(state.receivedHashes ?? []), ...hashes]),
+    ].sort(),
+  }
+}
+
 function canRetire(item: SyncOutboxItem, now: number): boolean {
   if (
     item.status === "pending" ||
@@ -746,6 +768,27 @@ export function createIndexedDbSyncRepository(
     return retired
   }
 
+  function receivedHashesCompanion(
+    hashes: readonly string[]
+  ): LibraryCommitCompanion {
+    return {
+      stores: ["sync-state"],
+      async write(transaction) {
+        if (!transaction || hashes.length === 0) return
+        const store = transaction.objectStore("sync-state")
+        const id = stateId(accountId)
+        const stored = await requestResult<StoredSyncState | undefined>(
+          store.get(id)
+        )
+        const { id: _id, ...current } = stored ?? {
+          id,
+          ...clone(EMPTY_SYNC_STATE),
+        }
+        store.put({ id, ...withReceivedHashes(current, hashes) })
+      },
+    }
+  }
+
   async function completeOutbox(id: string, leaseId: string): Promise<boolean> {
     const db = await openStorageDatabase()
     if (!db) return false
@@ -855,6 +898,7 @@ export function createIndexedDbSyncRepository(
     claimOutbox,
     recoverInFlightOutbox,
     retireOutbox,
+    receivedHashesCompanion,
     completeOutbox,
     failOutbox,
     adoptUnscopedOutbox,
@@ -1131,6 +1175,21 @@ export function createMemorySyncRepository(
     return recovered
   }
 
+  function receivedHashesCompanion(
+    hashes: readonly string[]
+  ): LibraryCommitCompanion {
+    return {
+      stores: [],
+      write() {
+        if (hashes.length === 0) return
+        storage.states.set(
+          stateId(accountId),
+          withReceivedHashes(clone(readState() ?? EMPTY_SYNC_STATE), hashes)
+        )
+      },
+    }
+  }
+
   async function retireOutbox(
     ids: readonly string[],
     timestamp: number
@@ -1243,6 +1302,7 @@ export function createMemorySyncRepository(
     claimOutbox,
     recoverInFlightOutbox,
     retireOutbox,
+    receivedHashesCompanion,
     completeOutbox,
     failOutbox,
     adoptUnscopedOutbox,

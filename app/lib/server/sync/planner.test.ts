@@ -379,6 +379,30 @@ describe("activity sync planner", () => {
     }
   })
 
+  test("a copy downloaded in an unfinished page takes the server's metadata at cursor zero", () => {
+    // Stored by an interrupted first sync, then renamed on another device.
+    // Its local metadata is the server's own earlier version, not an edit.
+    const renamed = { ...remote(HASH_A), name: "Renamed elsewhere" }
+    const downloaded = plan(
+      [local(HASH_A, { id: "downloaded" })],
+      state({ receivedHashes: [HASH_A] }),
+      window({ activities: [renamed] })
+    )
+    expect(downloaded.intents).toMatchObject([
+      { type: "apply-remote-metadata", contentHash: HASH_A },
+    ])
+
+    // A copy the device had on its own still wins a cursor-zero walk.
+    const own = plan(
+      [local(HASH_A, { id: "own" })],
+      state(),
+      window({ activities: [renamed] })
+    )
+    expect(own.intents).toMatchObject([
+      { type: "upload", reason: "local-wins-from-scratch" },
+    ])
+  })
+
   test("from-scratch tombstones never delete a local activity", () => {
     const result = plan(
       [local(HASH_A)],

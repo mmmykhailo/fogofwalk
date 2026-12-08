@@ -27,6 +27,7 @@ import {
 } from "./storage"
 import { createIndexedDbActivityLibraryRepository } from "./activities/repository"
 import { createActivityLibrary } from "./activities/library"
+import { createIndexedDbSyncRepository } from "./server/sync/repository"
 
 type StoreName =
   | "activities"
@@ -508,6 +509,48 @@ describe("activity summary storage recovery", () => {
       ])
     )
     expect(fakeIndexedDb.database!.metrics.activityGetAll).toBe(0)
+  })
+
+  test("stores downloaded geometry and its origin in one transaction", async () => {
+    await saveActivities([activity("first", 100)])
+    const library = createActivityLibrary(
+      createIndexedDbActivityLibraryRepository()
+    )
+    await library.initialize()
+    const sync = createIndexedDbSyncRepository()
+    const downloaded = {
+      ...activity("remote", 200),
+      contentHash: "h".repeat(64),
+    }
+    const database = fakeIndexedDb.database!
+    const transactions: string[][] = []
+    const open = database.transaction.bind(database)
+    database.transaction = (names, mode) => {
+      transactions.push(typeof names === "string" ? [names] : [...names])
+      return open(names, mode)
+    }
+
+    await library.dispatch(
+      {
+        type: "applyRemote",
+        operationId: "batch",
+        changes: [{ type: "upsert", activity: downloaded }],
+      },
+      { companion: sync.receivedHashesCompanion!([downloaded.contentHash]) }
+    )
+
+    // One transaction covers both stores: a page killed mid-write leaves
+    // either both or neither.
+    expect(
+      transactions.filter(
+        (names) => names.includes("activities") && names.includes("sync-state")
+      )
+    ).toHaveLength(1)
+    expect(database.raw("activities").has("remote")).toBe(true)
+    expect(await sync.loadState()).toMatchObject({
+      receivedHashes: [downloaded.contentHash],
+      serverHashes: [downloaded.contentHash],
+    })
   })
 
   test("falls back to stored activities when another writer moved the revision", async () => {

@@ -276,20 +276,22 @@ these properties when touching imports, workers, or map rendering:
   does not report pending work forever. A batch that cannot be stored aborts
   the run; it must never be recorded as one failed effect, or the cursor
   could advance past activities that were not saved.
-- **A page's downloads are recorded as the server's before any is stored.**
-  At the start of a page the executor writes the hashes it is about to
-  download to `SyncState.receivedHashes`, once. On a replay the stored ones
-  are local, and the planner treats a local copy with a tombstone as a
-  deliberate re-import to upload back; `serverHashes` cannot prevent that
-  because a cursor-zero walk ignores it. A hash in `receivedHashes` makes the
-  planner apply the tombstone instead. The record goes first because the two
-  stores do not share a transaction: a recorded hash with no local copy is
-  inert, a stored copy with no record is the resurrection. It covers only a
-  tombstone this device has not applied yet, and a hash leaves it when its
-  tombstone is applied or the cursor advances, so a later re-import of the
-  same file is uploaded, not deleted again. For the same reason a held
-  cursor-zero page does not mark such a tombstone applied until its deletion
-  has actually finished.
+- **A stored batch is recorded as the server's in the same transaction.**
+  Batches become durable while the cursor still points at the start of the
+  page, so a replay finds those activities locally, and a cursor-zero walk
+  reads local copies as the device's own (`serverHashes` is ignored there).
+  The library commit that stores a batch therefore carries a companion write
+  (`LibraryCommitCompanion`, from `receivedHashesCompanion`) that adds its
+  hashes to `SyncState.receivedHashes` and `serverHashes` in the same
+  IndexedDB transaction. `receivedHashes` means exactly "stored here from
+  the server while the cursor has not passed it": never a hash that was only
+  planned (a file the user then imports would be treated as the server's and
+  deleted), never a stored copy left unmarked. For such a hash the planner,
+  even at cursor zero, applies a tombstone this device has not applied yet
+  instead of uploading the copy back, and takes the server's metadata instead
+  of uploading the copy's stale one. A hash leaves the list when its
+  tombstone is applied, when the page carries a winning tombstone with no
+  deletion left to make, or when the cursor advances.
 - **Whole-library work waits while a page's batches land.** The executor
   takes `holdDerivedWork` at the first stored batch and releases it before the
   page starts uploading, when the page ends, and when the run exits.
@@ -317,13 +319,6 @@ these properties when touching imports, workers, or map rendering:
   their hashes from `receivedHashes` and `serverHashes`. This one goes after
   the library commit: recorded first, a page killed in between would keep a
   local copy whose tombstone reads as applied and upload it back.
-- **`receivedHashes` only ever protects a copy that exists.** The list is
-  written before anything is stored, so it can name hashes with no local
-  copy. A tombstone for such a hash schedules no deletion; the page then
-  marks it applied like any other historical tombstone and drops the hash
-  from the list. Only a deletion the plan actually scheduled and has not
-  finished is kept back. Otherwise a file the user imports later would be
-  deleted by the next sync instead of uploaded.
 - **Stale rejected rows are retired too.** A `permanent` planned row keyed to
   an old library revision can never be retried or cleared and would hold the
   sync status on an error forever. If the effect is still wanted, the current

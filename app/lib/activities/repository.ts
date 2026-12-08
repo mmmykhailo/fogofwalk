@@ -69,7 +69,21 @@ export interface ActivityLibraryRepository {
 }
 
 /** Durable effects that must be committed with a canonical library mutation. */
+/**
+ * A write that must land in the same transaction as a library commit, or not
+ * at all. Sync uses it to record where downloaded geometry came from: stored
+ * separately, a page killed between the two writes leaves one without the
+ * other.
+ */
+export interface LibraryCommitCompanion {
+  /** Object stores the commit's transaction must also cover. */
+  stores: readonly string[]
+  /** `transaction` is null for repositories that are not IndexedDB. */
+  write(transaction: IDBTransaction | null): void | Promise<void>
+}
+
 export interface ActivityLibraryCommitOptions {
+  companion?: LibraryCommitCompanion
   /**
    * A factory is evaluated after the command has produced its authoritative
    * LibraryChange. The array form remains for generic repository adapters, but
@@ -784,9 +798,15 @@ export function createIndexedDbActivityLibraryRepository(): IndexedDbActivityLib
         typeof options.outbox === "function" ||
         (options.outbox?.length ?? 0) > 0
       const transaction = db.transaction(
-        hasOutbox
-          ? ["activities", "activity-summaries", "library-meta", "sync-outbox"]
-          : ["activities", "activity-summaries", "library-meta"],
+        [
+          ...new Set([
+            "activities",
+            "activity-summaries",
+            "library-meta",
+            ...(hasOutbox ? ["sync-outbox"] : []),
+            ...(options.companion?.stores ?? []),
+          ]),
+        ],
         "readwrite"
       )
       const activityStore = transaction.objectStore("activities")
@@ -874,6 +894,7 @@ export function createIndexedDbActivityLibraryRepository(): IndexedDbActivityLib
           byDedupeKey.set(next.dedupeKey, next)
         }
       }
+      await options.companion?.write(transaction)
       await transactionResult(transaction)
       return result
     } catch (error) {
@@ -1086,6 +1107,7 @@ export function createMemoryActivityLibraryRepository(
       throw createActivityLibraryConflictError(expectedRevision, state.revision)
     }
     const result = applyLibraryCommand(state, command)
+    await options.companion?.write(null)
     state = result.snapshot
     for (const input of outboxInputs(options, result)) {
       const existing = [...outbox.values()].find(
