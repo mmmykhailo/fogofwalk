@@ -78,8 +78,16 @@ export interface ActivityLibraryRepository {
 export interface LibraryCommitCompanion {
   /** Object stores the commit's transaction must also cover. */
   stores: readonly string[]
-  /** `transaction` is null for repositories that are not IndexedDB. */
-  write(transaction: IDBTransaction | null): void | Promise<void>
+  /**
+   * Called with the commit about to be stored, so the write can follow what
+   * the command actually changed rather than what it asked for. `transaction`
+   * is null for repositories that are not IndexedDB. If this throws, nothing
+   * of the commit is stored.
+   */
+  write(
+    transaction: IDBTransaction | null,
+    commit: LibraryCommit
+  ): void | Promise<void>
 }
 
 export interface ActivityLibraryCommitOptions {
@@ -793,11 +801,12 @@ export function createIndexedDbActivityLibraryRepository(): IndexedDbActivityLib
       )
     }
 
+    let transaction: IDBTransaction | null = null
     try {
       const hasOutbox =
         typeof options.outbox === "function" ||
         (options.outbox?.length ?? 0) > 0
-      const transaction = db.transaction(
+      transaction = db.transaction(
         [
           ...new Set([
             "activities",
@@ -894,10 +903,18 @@ export function createIndexedDbActivityLibraryRepository(): IndexedDbActivityLib
           byDedupeKey.set(next.dedupeKey, next)
         }
       }
-      await options.companion?.write(transaction)
+      await options.companion?.write(transaction, result)
       await transactionResult(transaction)
       return result
     } catch (error) {
+      // The puts above are already queued. Without an explicit abort a
+      // failure after them (the companion write, most of all) would still
+      // let the transaction commit the activities on its own.
+      try {
+        transaction?.abort()
+      } catch {
+        // Already finished or aborted.
+      }
       if (isActivityLibraryConflictError(error)) throw error
       throw toActivityStorageError(error, "saving the activity library")
     }
@@ -1107,7 +1124,7 @@ export function createMemoryActivityLibraryRepository(
       throw createActivityLibraryConflictError(expectedRevision, state.revision)
     }
     const result = applyLibraryCommand(state, command)
-    await options.companion?.write(null)
+    await options.companion?.write(null, result)
     state = result.snapshot
     for (const input of outboxInputs(options, result)) {
       const existing = [...outbox.values()].find(

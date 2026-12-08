@@ -18,6 +18,7 @@ import {
   type SyncOutboxItemInput,
   type SyncOutboxOperation,
   type SyncRepository,
+  addedContentHashes,
   withReceivedHashes,
 } from "./repository"
 import type { LibraryCommitCompanion } from "~/lib/activities/repository"
@@ -839,20 +840,17 @@ export function createActivitySyncExecutor(
       // rename with its stale metadata). Recorded any earlier, the list would
       // also name hashes that were only planned, and a file the user imports
       // themselves would be treated as the server's and deleted.
-      const storedHashes = changes.flatMap((change) =>
-        change.type === "upsert" && change.activity.contentHash
-          ? [change.activity.contentHash]
-          : []
-      )
-      const companion =
-        storedHashes.length > 0
-          ? options.repository.receivedHashesCompanion?.(storedHashes)
-          : undefined
+      const companion = changes.some((change) => change.type === "upsert")
+        ? options.repository.receivedHashesCompanion?.()
+        : undefined
       const commit = await options.library.dispatch(
         { type: "applyRemote", operationId: createUuid(), changes },
         companion ? { companion } : undefined
       )
-      const recorded = withReceivedHashes(state, storedHashes)
+      // Only what the commit newly stored. A download that merged into a copy
+      // the device already had (the user imported the same file meanwhile)
+      // leaves that copy the user's own.
+      const recorded = withReceivedHashes(state, addedContentHashes(commit))
       // A repository without a companion write gets the record in the state
       // commit below instead.
       const recordPending = companion === undefined && recorded !== state

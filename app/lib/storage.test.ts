@@ -536,7 +536,7 @@ describe("activity summary storage recovery", () => {
         operationId: "batch",
         changes: [{ type: "upsert", activity: downloaded }],
       },
-      { companion: sync.receivedHashesCompanion!([downloaded.contentHash]) }
+      { companion: sync.receivedHashesCompanion!() }
     )
 
     // One transaction covers both stores: a page killed mid-write leaves
@@ -550,6 +550,71 @@ describe("activity summary storage recovery", () => {
     expect(await sync.loadState()).toMatchObject({
       receivedHashes: [downloaded.contentHash],
       serverHashes: [downloaded.contentHash],
+    })
+  })
+
+  test("stores nothing of a commit whose companion write fails", async () => {
+    await saveActivities([activity("first", 100)])
+    const library = createActivityLibrary(
+      createIndexedDbActivityLibraryRepository()
+    )
+    const before = await library.initialize()
+
+    await expect(
+      library.dispatch(
+        {
+          type: "applyRemote",
+          operationId: "batch",
+          changes: [{ type: "upsert", activity: activity("remote", 200) }],
+        },
+        {
+          companion: {
+            stores: ["sync-state"],
+            write: () => {
+              throw new Error("the record could not be written")
+            },
+          },
+        }
+      )
+    ).rejects.toThrow()
+
+    // Geometry without its record is the state the pairing exists to prevent.
+    const database = fakeIndexedDb.database!
+    expect(database.raw("activities").has("remote")).toBe(false)
+    expect(database.raw("activity-summaries").has("remote")).toBe(false)
+    const stored = await createIndexedDbActivityLibraryRepository().load()
+    expect(stored.revision).toBe(before.revision)
+  })
+
+  test("records received hashes over an unreadable stored sync state", async () => {
+    await saveActivities([activity("first", 100)])
+    const library = createActivityLibrary(
+      createIndexedDbActivityLibraryRepository()
+    )
+    await library.initialize()
+    const sync = createIndexedDbSyncRepository()
+    // Damaged: no `serverHashes`.
+    fakeIndexedDb
+      .database!.raw("sync-state")
+      .set("default", { id: "default", cursor: 4 })
+    const downloaded = {
+      ...activity("remote", 200),
+      contentHash: "h".repeat(64),
+    }
+
+    await library.dispatch(
+      {
+        type: "applyRemote",
+        operationId: "batch",
+        changes: [{ type: "upsert", activity: downloaded }],
+      },
+      { companion: sync.receivedHashesCompanion!() }
+    )
+
+    expect(fakeIndexedDb.database!.raw("activities").has("remote")).toBe(true)
+    expect(await sync.loadState()).toMatchObject({
+      cursor: 0,
+      receivedHashes: [downloaded.contentHash],
     })
   })
 

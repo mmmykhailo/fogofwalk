@@ -281,9 +281,11 @@ these properties when touching imports, workers, or map rendering:
   page, so a replay finds those activities locally, and a cursor-zero walk
   reads local copies as the device's own (`serverHashes` is ignored there).
   The library commit that stores a batch therefore carries a companion write
-  (`LibraryCommitCompanion`, from `receivedHashesCompanion`) that adds its
-  hashes to `SyncState.receivedHashes` and `serverHashes` in the same
-  IndexedDB transaction. `receivedHashes` means exactly "stored here from
+  (`LibraryCommitCompanion`, from `receivedHashesCompanion`) that adds the
+  hashes the commit actually added to `SyncState.receivedHashes` and
+  `serverHashes` in the same IndexedDB transaction; if that write fails the
+  commit is aborted and stores nothing. A download that merged into a copy
+  the device already had is not recorded: that copy is the user's own. `receivedHashes` means exactly "stored here from
   the server while the cursor has not passed it": never a hash that was only
   planned (a file the user then imports would be treated as the server's and
   deleted), never a stored copy left unmarked. For such a hash the planner,

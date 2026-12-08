@@ -116,10 +116,12 @@ export interface SyncRepository {
   retireOutbox?(ids: readonly string[], now: number): Promise<number>
   /**
    * A write for the library commit that stores downloaded activities: it
-   * records their hashes as received from the server (`receivedHashes`, and
-   * `serverHashes`) in that same transaction.
+   * records the hashes that commit actually adds as received from the server
+   * (`receivedHashes`, and `serverHashes`) in that same transaction. A
+   * download that merged into a copy the device already had is not added
+   * and is not recorded: that copy is the user's own.
    */
-  receivedHashesCompanion?(hashes: readonly string[]): LibraryCommitCompanion
+  receivedHashesCompanion?(): LibraryCommitCompanion
   completeOutbox(id: string, leaseId: string): Promise<boolean>
   failOutbox(
     id: string,
@@ -340,6 +342,15 @@ function canClaim(item: SyncOutboxItem, now: number): boolean {
 }
 
 /** Unfinished and not currently owned by a live lease. */
+/** Hashes of the activities a library commit newly stored. */
+export function addedContentHashes(commit: {
+  change: { added: readonly { contentHash?: string }[] }
+}): string[] {
+  return commit.change.added.flatMap(({ contentHash }) =>
+    contentHash ? [contentHash] : []
+  )
+}
+
 /** `state` with `hashes` on record as stored here from the server. */
 export function withReceivedHashes(
   state: SyncState,
@@ -768,22 +779,23 @@ export function createIndexedDbSyncRepository(
     return retired
   }
 
-  function receivedHashesCompanion(
-    hashes: readonly string[]
-  ): LibraryCommitCompanion {
+  function receivedHashesCompanion(): LibraryCommitCompanion {
     return {
       stores: ["sync-state"],
-      async write(transaction) {
+      async write(transaction, commit) {
+        const hashes = addedContentHashes(commit)
         if (!transaction || hashes.length === 0) return
         const store = transaction.objectStore("sync-state")
         const id = stateId(accountId)
         const stored = await requestResult<StoredSyncState | undefined>(
           store.get(id)
         )
-        const { id: _id, ...current } = stored ?? {
-          id,
-          ...clone(EMPTY_SYNC_STATE),
-        }
+        // A missing or unreadable record is what `loadState` reports as no
+        // state at all, and the run is working from an empty one.
+        const { id: _id, ...candidate } = stored ?? { id }
+        const current = isSyncState(candidate)
+          ? candidate
+          : clone(EMPTY_SYNC_STATE)
         store.put({ id, ...withReceivedHashes(current, hashes) })
       },
     }
@@ -1175,12 +1187,11 @@ export function createMemorySyncRepository(
     return recovered
   }
 
-  function receivedHashesCompanion(
-    hashes: readonly string[]
-  ): LibraryCommitCompanion {
+  function receivedHashesCompanion(): LibraryCommitCompanion {
     return {
       stores: [],
-      write() {
+      write(_transaction, commit) {
+        const hashes = addedContentHashes(commit)
         if (hashes.length === 0) return
         storage.states.set(
           stateId(accountId),

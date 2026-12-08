@@ -1399,6 +1399,65 @@ describe("ActivitySyncExecutor batched downloads", () => {
     ])
   })
 
+  test("leaves a copy the user imported during its download as their own", async () => {
+    const [x, failing] = [HASHES[0]!, HASHES[1]!]
+    const library = createActivityLibrary(
+      createMemoryActivityLibraryRepository([])
+    )
+    const repository = createMemorySyncRepository({})
+    const uploads: string[] = []
+    let runs = 0
+    const run = (page: ManifestPage) =>
+      createActivitySyncExecutor({
+        repository,
+        library,
+        transport: transportFor(new Map([[0, page]]), {
+          download: async (contentHash) => {
+            if (contentHash === failing) throw new Error("body unavailable")
+            // The user imports the very same file while its body is in flight.
+            await library.dispatch({
+              type: "import",
+              operationId: "import",
+              activities: [activity("imported", x)],
+            })
+            return payload()
+          },
+          upload: async (value) => {
+            uploads.push(value.contentHash ?? "")
+          },
+        }),
+        owner: `run-${runs}`,
+        random: () => 0,
+        now: () => Date.now() + runs++ * 60 * 60_000,
+        downloadCommitActivities: 1,
+      }).run()
+
+    const held = await run({
+      activities: [meta(x), meta(failing)],
+      deletions: [],
+      cursor: 9,
+      hasMore: false,
+    })
+    expect(held.state.cursor).toBe(0)
+    // The download merged into the user's record; nothing was newly stored.
+    expect(held.state.receivedHashes).toBeUndefined()
+
+    // X is deleted on another device while the page is still held.
+    const later: ManifestPage = {
+      activities: [meta(failing)],
+      deletions: [{ contentHash: x, deletedAt: 8 }],
+      cursor: 9,
+      hasMore: false,
+    }
+    await run(later)
+    await run(later)
+
+    expect(
+      library.getSnapshot().activities.map(({ contentHash }) => contentHash)
+    ).toEqual([x])
+    expect(uploads).toContain(x)
+  })
+
   test("keeps a downloaded copy marked when an older tombstone for it is on the page", async () => {
     const [revived, failing] = [HASHES[0]!, HASHES[1]!]
     const library = createActivityLibrary(
