@@ -155,6 +155,54 @@ describe("activity library metadata broadcasts", () => {
   })
 })
 
+describe("activity library conflicts", () => {
+  test("tells listeners what another tab committed before reporting its own change", async () => {
+    // Two tabs over one store; tab A's notices are being held, so tab B
+    // learns about A's commits only when its own commit conflicts.
+    const repository = createMemoryActivityLibraryRepository([
+      activity("first"),
+    ])
+    const tabA = createActivityLibrary(repository)
+    const tabB = createActivityLibrary(repository)
+    await tabA.initialize()
+    await tabB.initialize()
+    const seen: { added: string[]; total: number }[] = []
+    tabB.subscribe((snapshot, change) =>
+      seen.push({
+        added: change.added.map(({ id }) => id),
+        total: snapshot.activities.length,
+      })
+    )
+
+    await tabA.dispatch({
+      type: "import",
+      operationId: "sync-batch",
+      activities: [activity("synced-1"), activity("synced-2")],
+    })
+    await tabB.dispatch({
+      type: "import",
+      operationId: "user-import",
+      activities: [activity("imported")],
+    })
+
+    // Every activity that entered the snapshot was announced as added, so a
+    // consumer that follows changes (the fog) covers all of them.
+    expect(seen).toEqual([
+      { added: ["synced-1", "synced-2"], total: 3 },
+      { added: ["imported"], total: 4 },
+    ])
+  })
+
+  test("freezes stats so a shared record cannot be edited in place", async () => {
+    const library = createActivityLibrary(
+      createMemoryActivityLibraryRepository([activity("first")])
+    )
+    const [record] = (await library.initialize()).activities
+
+    expect(Object.isFrozen(record!.stats)).toBe(true)
+  })
+})
+
 describe("activity library snapshot sharing", () => {
   test("hands out one frozen copy of the geometry instead of cloning it", async () => {
     const library = createActivityLibrary(

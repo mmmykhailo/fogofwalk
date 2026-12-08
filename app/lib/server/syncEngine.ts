@@ -585,11 +585,6 @@ async function runActivitySync(
     stored.downloadedCount = 0
     stored.deletedIds = []
   }
-  // A page is stored in many small commits. Work that covers the whole
-  // library is held until the run ends and then done once: the unique-distance
-  // projection, and the notice that makes every other tab reload the library.
-  const resumeProjection = uniqueDistanceProjection.pause()
-  const resumeBroadcasts = activityLibrary.deferBroadcasts()
   const result = await createActivitySyncExecutor({
     repository,
     library: activityLibrary,
@@ -606,6 +601,19 @@ async function runActivitySync(
         result: "progress",
       })
     },
+    // A page's downloads are stored in many small commits. Work that covers
+    // the whole library is held while they land and then done once: the
+    // unique-distance projection, and the notice that makes every other tab
+    // reload the library. The executor releases this before it starts
+    // uploading, so the rate-limited upload phase never runs under it.
+    holdDerivedWork: () => {
+      const resumeProjection = uniqueDistanceProjection.pause()
+      const resumeBroadcasts = activityLibrary.deferBroadcasts()
+      return () => {
+        resumeBroadcasts()
+        resumeProjection()
+      }
+    },
     onLibraryChange: (change) => {
       stored.downloadedCount += change.downloadedCount
       stored.deletedIds.push(...change.deletedIds)
@@ -615,10 +623,6 @@ async function runActivitySync(
     .catch((error: unknown) => {
       publishStored()
       throw error
-    })
-    .finally(() => {
-      resumeBroadcasts()
-      resumeProjection()
     })
 
   // Metadata-only manifest echoes already reach every live projection through

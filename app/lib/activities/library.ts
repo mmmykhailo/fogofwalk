@@ -25,6 +25,11 @@ const CHANNEL_NAME = "fogofwalk:activity-library"
 const LOCK_NAME = "fogofwalk:activity-library-write"
 
 function freezeActivity(activity: ParsedActivity): ParsedActivity {
+  // `stats` is frozen too: records are shared by every consumer, and a value
+  // written in place would change the canonical library behind its revision.
+  if (activity.stats && !Object.isFrozen(activity.stats)) {
+    Object.freeze(activity.stats)
+  }
   return Object.isFrozen(activity) ? activity : Object.freeze(activity)
 }
 
@@ -467,6 +472,28 @@ export function createActivityLibrary(
     return true
   }
 
+  /**
+   * Reload after another tab moved the revision under a commit of ours, and
+   * tell listeners what that tab changed.
+   *
+   * The retried commit reports only its own delta. Without this, whatever the
+   * other tab added reaches the map (which projects the whole snapshot) but
+   * not consumers that follow changes: the fog would append one route, miss
+   * the rest, and be cached as complete for all of them. The other tab's own
+   * notice does not repair it, because by then the revision already matches.
+   */
+  async function adoptExternalSnapshot(): Promise<void> {
+    const previous = snapshot
+    const next = shareSnapshot(await repository.load())
+    snapshot = next
+    summarySnapshot = null
+    if (!previous || next.revision === previous.revision) return
+    const change = changeBetween(previous, next)
+    for (const listener of listeners) {
+      listener(shareSnapshot(next), cloneChange(change))
+    }
+  }
+
   async function refresh(): Promise<void> {
     if (refreshPromise) return refreshPromise
     refreshPromise = enqueue(async () => {
@@ -694,8 +721,7 @@ export function createActivityLibrary(
         if (!isActivityLibraryConflictError(error) || attempt >= 2) {
           throw error
         }
-        snapshot = shareSnapshot(await repository.load())
-        summarySnapshot = null
+        await adoptExternalSnapshot()
         return null
       })
       if (!metadata) continue
@@ -747,7 +773,7 @@ export function createActivityLibrary(
           if (!isActivityLibraryConflictError(error) || attempt >= 2) {
             throw error
           }
-          snapshot = shareSnapshot(await repository.load())
+          await adoptExternalSnapshot()
           return null
         })
         if (!commit) continue

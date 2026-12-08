@@ -95,6 +95,13 @@ export interface SyncExecutorOptions {
    * has still changed the library and returns no result to say so.
    */
   onLibraryChange?: (change: SyncLibraryChange) => void
+  /**
+   * Hold work that covers the whole library while a page's downloads are
+   * being stored in batches; the returned function releases it. It is taken
+   * at the first stored batch and released before the page starts uploading
+   * and when the page ends, so it never spans the rate-limited upload phase.
+   */
+  holdDerivedWork?: () => () => void
 }
 
 export interface SyncLibraryChange {
@@ -766,8 +773,27 @@ export function createActivitySyncExecutor(
   const onProgress = options.onProgress
   const signal = options.signal
   const excludedLocalHashes = new Set(options.excludedLocalHashes ?? [])
+  let releaseDerivedWork: (() => void) | null = null
+
+  function holdDerivedWork(): void {
+    releaseDerivedWork ??= options.holdDerivedWork?.() ?? null
+  }
+
+  function resumeDerivedWork(): void {
+    const release = releaseDerivedWork
+    releaseDerivedWork = null
+    release?.()
+  }
 
   async function run(): Promise<SyncExecutorResult> {
+    try {
+      return await runPages()
+    } finally {
+      resumeDerivedWork()
+    }
+  }
+
+  async function runPages(): Promise<SyncExecutorResult> {
     throwIfSyncAborted(signal)
     // Planning and local metadata effects need only the summary projection.
     // Upgrade to the full activity snapshot below only when a geometry-bearing
@@ -795,6 +821,7 @@ export function createActivitySyncExecutor(
       throwIfSyncAborted(signal)
       await options.library.initialize()
       throwIfSyncAborted(signal)
+      holdDerivedWork()
       const commit = await options.library.dispatch({
         type: "applyRemote",
         operationId: createUuid(),
@@ -946,6 +973,7 @@ export function createActivitySyncExecutor(
       // Whatever the batches above did not already persist.
       // Their outbox rows complete with the page's state commit below.
       await commitRemoteChanges(pageResult.changes, [])
+      resumeDerivedWork()
       throwIfSyncAborted(signal)
       if (pageResult.metadataPatches.length > 0) {
         throwIfSyncAborted(signal)
@@ -1150,9 +1178,35 @@ export function createActivitySyncExecutor(
     const metadataPatches: ActivityMetadataPatch[] = []
     const failures: SyncEffectFailure[] = []
 
-    for (const entry of work) {
+    // A page's effects are one per content hash and independent of each
+    // other, so everything that changes the library runs first and uploads
+    // last. Uploads are rate limited to minutes for a large library; with
+    // them interleaved, the last downloads would stay unstored and derived
+    // work would stay on hold for that whole time.
+    const ordered = flushChanges
+      ? [
+          ...work.filter((entry) => entry.operation !== "upload"),
+          ...work.filter((entry) => entry.operation === "upload"),
+        ]
+      : work
+    let uploading = false
+
+    for (const entry of ordered) {
       throwIfSyncAborted(signal)
       const { item, intentId, operation, contentHash } = entry
+      if (flushChanges && operation === "upload" && !uploading) {
+        uploading = true
+        if (changes.length > 0) {
+          const batch = changes
+          const batchCompletions = changeCompletions
+          changes = []
+          changeCompletions = []
+          pendingChangePoints = 0
+          await flushChanges(batch, batchCompletions)
+          throwIfSyncAborted(signal)
+        }
+        resumeDerivedWork()
+      }
       if (item.status === "complete") {
         completedIntentIds.add(intentId)
         continue

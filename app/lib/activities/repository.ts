@@ -105,15 +105,14 @@ function immutableSnapshot(
   return {
     revision,
     coverageRevision,
-    activities: Object.freeze(
-      activities.map((activity) =>
-        Object.isFrozen(activity) ? activity : Object.freeze(activity)
-      )
-    ),
+    activities: Object.freeze(activities.map(freezeRecord)),
   }
 }
 
 function freezeRecord(activity: ParsedActivity): ParsedActivity {
+  if (activity.stats && !Object.isFrozen(activity.stats)) {
+    Object.freeze(activity.stats)
+  }
   return Object.isFrozen(activity) ? activity : Object.freeze(activity)
 }
 

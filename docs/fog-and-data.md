@@ -225,7 +225,9 @@ these properties when touching imports, workers, or map rendering:
   `structuredClone` of a snapshot, a change, or the map projection: on a few
   hundred routes each copy costs seconds of main-thread time and hundreds of
   megabytes, and sync used to make one per uploaded activity. Change a record
-  by replacing it with a spread copy, never in place.
+  by replacing it with a spread copy, never in place. The record and its
+  `stats` are frozen; geometry arrays are not (freezing millions of points is
+  its own cost), so that part is a convention.
 - **A commit costs its delta, not the library.** `ActivityLibrary.dispatch`
   passes its snapshot to `repository.commit()` as `base`. The IndexedDB
   repository checks `library-meta` inside the write transaction and, when the
@@ -288,12 +290,23 @@ these properties when touching imports, workers, or map rendering:
   same file is uploaded, not deleted again. For the same reason a held
   cursor-zero page does not mark such a tombstone applied until its deletion
   has actually finished.
-- **Whole-library work waits for the run to end.** `runActivitySync` pauses
-  the unique-distance projection (`pause()`) and holds cross-tab notices
-  (`ActivityLibrary.deferBroadcasts()`) while the executor runs, and releases
-  both in `finally`. Otherwise each batch would start a whole-library
-  projection that the next batch discards, and make every other tab reload
-  the library.
+- **Whole-library work waits while a page's batches land.** The executor
+  takes `holdDerivedWork` at the first stored batch and releases it before the
+  page starts uploading, when the page ends, and when the run exits.
+  `runActivitySync` uses it to pause the unique-distance projection
+  (`pause()`) and hold cross-tab notices
+  (`ActivityLibrary.deferBroadcasts()`); otherwise each batch would start a
+  whole-library projection that the next batch discards, and make every other
+  tab reload the library. A page's effects are one per content hash, so the
+  executor runs everything that changes the library first and uploads last:
+  the hold never spans the rate-limited upload phase, and the last downloads
+  are stored before it begins.
+- **A conflict reload is published as a change.** When a commit finds that
+  another tab moved the revision, the library reloads and first tells its
+  listeners what that tab changed (`changeBetween`), then reports its own
+  delta. Consumers that follow changes, the fog above all, would otherwise
+  miss the other tab's activities while the map shows them, and the fog would
+  be cached as complete. This matters most while notices are held.
 - **A batch's deletions are recorded with the batch.** The write that
   finishes a batch also adds its tombstones to `appliedTombstones` and drops
   their hashes from `receivedHashes` and `serverHashes`. This one goes after

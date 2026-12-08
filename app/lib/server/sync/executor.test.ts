@@ -987,6 +987,88 @@ describe("ActivitySyncExecutor batched downloads", () => {
     expect(library.getSnapshot().activities).toHaveLength(0)
   })
 
+  test("holds derived work only while batches are stored, and uploads last", async () => {
+    // Local activities sort between the remote ones by hash.
+    const locals = ["0", "2a", "6"].map((prefix, index) =>
+      activity(`local-${index}`, prefix.padEnd(64, "0"))
+    )
+    const library = createActivityLibrary(
+      createMemoryActivityLibraryRepository(locals)
+    )
+    const repository = createMemorySyncRepository({})
+    const events: string[] = []
+    library.subscribe((_, change) => {
+      if (change.added.length > 0) events.push(`store ${change.added.length}`)
+    })
+
+    const result = await createActivitySyncExecutor({
+      repository,
+      library,
+      transport: transportFor(onePage(), {
+        upload: async () => {
+          events.push("upload")
+        },
+      }),
+      owner: "test-executor",
+      random: () => 0,
+      downloadCommitActivities: 2,
+      holdDerivedWork: () => {
+        events.push("hold")
+        return () => events.push("release")
+      },
+    }).run()
+
+    // Everything downloaded is stored, and the hold is over, before the
+    // first upload; the rate-limited uploads never run under it.
+    expect(events).toEqual([
+      "hold",
+      "store 2",
+      "store 2",
+      "store 1",
+      "release",
+      "upload",
+      "upload",
+      "upload",
+    ])
+    expect(result.state.cursor).toBe(9)
+    expect(result.failures).toEqual([])
+  })
+
+  test("releases the hold when a run is interrupted", async () => {
+    const library = createActivityLibrary(
+      createMemoryActivityLibraryRepository([])
+    )
+    const controller = new AbortController()
+    let held = 0
+
+    await createActivitySyncExecutor({
+      repository: createMemorySyncRepository({}),
+      library,
+      transport: transportFor(onePage(), {
+        download: async (contentHash) => {
+          if (contentHash === HASHES[3]) {
+            controller.abort()
+            throw controller.signal.reason
+          }
+          return payload()
+        },
+      }),
+      owner: "test-executor",
+      random: () => 0,
+      signal: controller.signal,
+      downloadCommitActivities: 2,
+      holdDerivedWork: () => {
+        held++
+        return () => held--
+      },
+    })
+      .run()
+      .catch(() => undefined)
+
+    expect(held).toBe(0)
+    expect(library.getSnapshot().activities).toHaveLength(2)
+  })
+
   test("retires only stale planned rows, never device-originated ones", async () => {
     const local = activity("local-a", "9".repeat(64))
     const library = createActivityLibrary(
