@@ -193,6 +193,57 @@ describe("activity library conflicts", () => {
     ])
   })
 
+  test("does not report its own imports as updated when storage hands them back with defaults", async () => {
+    // Storage fills in defaults a freshly imported record does not carry
+    // (`isPublic: false`), and holds a newer derived unique distance.
+    const base = createMemoryActivityLibraryRepository([])
+    const repository = {
+      ...base,
+      load: async () => {
+        const stored = await base.load()
+        return {
+          ...stored,
+          activities: stored.activities.map((record) => ({
+            ...record,
+            isPublic: record.isPublic ?? false,
+            stats: { ...record.stats, uniqueDistanceKm: 0.4 },
+          })),
+        }
+      },
+    }
+    const tabA = createActivityLibrary(repository)
+    const tabB = createActivityLibrary(base)
+    await tabA.initialize()
+    const { isPublic: _isPublic, ...imported } = {
+      ...activity("mine"),
+      isPublic: undefined,
+    }
+    await tabA.dispatch({
+      type: "import",
+      operationId: "mine",
+      activities: [imported],
+    })
+    const updates: string[][] = []
+    tabA.subscribe((_, change) =>
+      updates.push(change.updated.map(({ id }) => id))
+    )
+
+    await tabB.initialize()
+    await tabB.dispatch({
+      type: "import",
+      operationId: "theirs",
+      activities: [activity("theirs")],
+    })
+    await tabA.dispatch({
+      type: "import",
+      operationId: "another",
+      activities: [activity("another")],
+    })
+
+    // An update would make the fog rebuild from scratch instead of appending.
+    expect(updates).toEqual([[], []])
+  })
+
   test("freezes stats so a shared record cannot be edited in place", async () => {
     const library = createActivityLibrary(
       createMemoryActivityLibraryRepository([activity("first")])

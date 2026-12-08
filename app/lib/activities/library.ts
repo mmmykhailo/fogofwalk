@@ -238,9 +238,26 @@ function sameActivity(
   first: LibrarySnapshot["activities"][number],
   second: LibrarySnapshot["activities"][number]
 ): boolean {
+  if (first === second) return true
+  // Fields a stored record is given defaults for when it is read back; the
+  // copy in memory may simply not have the key yet.
+  const sameMetadata =
+    first.name === second.name &&
+    (first.isPublic ?? false) === (second.isPublic ?? false) &&
+    first.activityType === second.activityType &&
+    first.startSunPhase === second.startSunPhase &&
+    (first.startedAtMs ?? null) === (second.startedAtMs ?? null)
+  // The content hash is the geometry identity, so two records that share one
+  // differ only in metadata. This also keeps a reload from serializing every
+  // route's coordinates twice on the main thread.
+  if (first.contentHash && second.contentHash) {
+    return first.contentHash === second.contentHash && sameMetadata
+  }
+  if (!sameMetadata) return false
   const comparable = (activity: LibrarySnapshot["activities"][number]) =>
     JSON.stringify({
       ...activity,
+      isPublic: activity.isPublic ?? false,
       stats: { ...activity.stats, uniqueDistanceKm: 0 },
     })
   return comparable(first) === comparable(second)

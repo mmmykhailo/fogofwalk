@@ -307,11 +307,29 @@ these properties when touching imports, workers, or map rendering:
   delta. Consumers that follow changes, the fog above all, would otherwise
   miss the other tab's activities while the map shows them, and the fog would
   be cached as complete. This matters most while notices are held.
+  `changeBetween` treats two records with the same `contentHash` as the same
+  geometry and compares only metadata, with the defaults storage fills in
+  (`isPublic: false`) and without `uniqueDistanceKm`; a spurious "updated"
+  record makes the fog rebuild from scratch, and comparing by hash avoids
+  serializing every route twice.
 - **A batch's deletions are recorded with the batch.** The write that
   finishes a batch also adds its tombstones to `appliedTombstones` and drops
   their hashes from `receivedHashes` and `serverHashes`. This one goes after
   the library commit: recorded first, a page killed in between would keep a
   local copy whose tombstone reads as applied and upload it back.
+- **`receivedHashes` only ever protects a copy that exists.** The list is
+  written before anything is stored, so it can name hashes with no local
+  copy. A tombstone for such a hash schedules no deletion; the page then
+  marks it applied like any other historical tombstone and drops the hash
+  from the list. Only a deletion the plan actually scheduled and has not
+  finished is kept back. Otherwise a file the user imports later would be
+  deleted by the next sync instead of uploaded.
+- **Stale rejected rows are retired too.** A `permanent` planned row keyed to
+  an old library revision can never be retried or cleared and would hold the
+  sync status on an error forever. If the effect is still wanted, the current
+  plan has enqueued it again.
+- **`commitStateAndOutbox` writes only the rows it changes.** A page of
+  downloads commits once per batch.
 - **Retired outbox rows are deleted.** They never ran. A completed row would
   satisfy a later plan that produces the same key and the effect would be
   skipped while its hash is recorded as server-known.

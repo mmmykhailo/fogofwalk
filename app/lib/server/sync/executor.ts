@@ -637,26 +637,28 @@ function stateAfterPage(
     }
   }
 
+  const unfinishedDeletions = new Set(
+    plan.intents.flatMap((intent) =>
+      intent.type === "apply-remote-tombstone" &&
+      !completedIntentIds.has(intent.intentId)
+        ? [intent.contentHash]
+        : []
+    )
+  )
+
   let appliedTombstones = plan.nextState.appliedTombstones
   if (requiredFailed) {
     const safe = new Map(Object.entries(base.appliedTombstones ?? {}))
     if (base.cursor === 0) {
       // A cursor-zero walk treats tombstones as history it has nothing to
-      // apply to. That is not true of a hash this device downloaded in an
-      // unfinished page: its tombstone is a real deletion still to be made,
-      // and marking it applied before its effect finishes would let the next
-      // run upload the copy back.
-      const awaited = new Set(base.receivedHashes ?? [])
-      for (const intent of plan.intents) {
-        if (
-          intent.type === "apply-remote-tombstone" &&
-          completedIntentIds.has(intent.intentId)
-        ) {
-          awaited.delete(intent.contentHash)
-        }
-      }
+      // apply to. The exception is a deletion the plan actually scheduled:
+      // a copy this device downloaded in an unfinished page. Until that
+      // effect finishes, marking the tombstone applied would let the next
+      // run upload the copy back. A tombstone with no scheduled deletion had
+      // no local copy to delete and is history like any other, even if its
+      // hash was only ever recorded as about to be downloaded.
       for (const tombstone of deletions) {
-        if (awaited.has(tombstone.contentHash)) continue
+        if (unfinishedDeletions.has(tombstone.contentHash)) continue
         const current = safe.get(tombstone.contentHash)
         if (current === undefined || tombstone.deletedAt > current) {
           safe.set(tombstone.contentHash, tombstone.deletedAt)
@@ -681,21 +683,20 @@ function stateAfterPage(
   const cursor = canAdvance ? plan.nextState.cursor : base.cursor
   // Once the cursor has moved past the page, its downloads are ordinary
   // server-known activities and the in-flight record has done its job.
-  // While the cursor is held, a hash also leaves the record once its
-  // tombstone has been applied: a copy that appears afterwards is the user's
-  // own re-import, not the server's.
+  // While the cursor is held, a hash also leaves the record as soon as the
+  // page carries its tombstone and no deletion is left to make for it: the
+  // deletion was applied, or there was never a local copy (the download was
+  // only planned). A copy that appears afterwards is the user's own
+  // re-import, not the server's, and must be uploaded, not deleted.
   const { receivedHashes, ...rest } = base
-  const deleted = new Set(
-    plan.intents.flatMap((intent) =>
-      intent.type === "apply-remote-tombstone" &&
-      completedIntentIds.has(intent.intentId)
-        ? [intent.contentHash]
-        : []
-    )
+  const settled = new Set(
+    deletions
+      .map((tombstone) => tombstone.contentHash)
+      .filter((hash) => !unfinishedDeletions.has(hash))
   )
   const stillReceived =
     cursor === base.cursor
-      ? (receivedHashes ?? []).filter((hash) => !deleted.has(hash))
+      ? (receivedHashes ?? []).filter((hash) => !settled.has(hash))
       : []
   return {
     ...rest,
@@ -1073,6 +1074,10 @@ export function createActivitySyncExecutor(
     // This plan was rebuilt from the same manifest cursor, so it already
     // carries everything those rows stood for. Device-originated effects
     // (`source: "local"`) are not derived from a plan and are never retired.
+    // A rejected (`permanent`) row is retired too: under its old key it can
+    // never be retried or cleared, so it would hold the sync status on an
+    // error forever. If the effect is still wanted, this plan has enqueued
+    // it again and a fresh rejection replaces the stale one.
     // Retired rows are deleted, not completed: a later plan can produce the
     // same key again, and a completed row would make it look already done.
     const planned = new Set([...items.values()].map((item) => item.id))
@@ -1081,7 +1086,6 @@ export function createActivitySyncExecutor(
         (item) =>
           !planned.has(item.id) &&
           item.status !== "complete" &&
-          item.status !== "permanent" &&
           isPlannedEffectPayload(item.payload)
       )
       .map((item) => item.id)

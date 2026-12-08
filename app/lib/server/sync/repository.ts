@@ -334,7 +334,13 @@ function canClaim(item: SyncOutboxItem, now: number): boolean {
 
 /** Unfinished and not currently owned by a live lease. */
 function canRetire(item: SyncOutboxItem, now: number): boolean {
-  if (item.status === "pending" || item.status === "retryable") return true
+  if (
+    item.status === "pending" ||
+    item.status === "retryable" ||
+    item.status === "permanent"
+  ) {
+    return true
+  }
   return item.status === "in-flight" && (item.leaseUntil ?? 0) <= now
 }
 
@@ -483,6 +489,9 @@ export function createIndexedDbSyncRepository(
       }
     }
     const now = Date.now()
+    // Only rows this commit changes are written back. A page of downloads
+    // commits many times, and rewriting every row each time is pure churn.
+    const changed = new Set<string>()
     const byDedupeKey = new Map(existing.map((item) => [item.dedupeKey, item]))
     for (const item of commit.enqueue ?? []) {
       const prepared = prepareOutboxInput(item, accountId)
@@ -505,6 +514,8 @@ export function createIndexedDbSyncRepository(
         }
         byId.set(split.active.id, split.active)
         byId.set(split.pending.id, split.pending)
+        changed.add(split.active.id)
+        changed.add(split.pending.id)
         byDedupeKey.set(split.active.dedupeKey, split.active)
         byDedupeKey.set(split.pending.dedupeKey, split.pending)
         continue
@@ -516,10 +527,12 @@ export function createIndexedDbSyncRepository(
         byDedupeKey.delete(current.dedupeKey)
       }
       byId.set(next.id, next)
+      changed.add(next.id)
       byDedupeKey.set(next.dedupeKey, next)
     }
     for (const completion of commit.complete) {
       const item = byId.get(completion.id)!
+      changed.add(item.id)
       byId.set(item.id, {
         ...item,
         status: "complete",
@@ -533,7 +546,7 @@ export function createIndexedDbSyncRepository(
       id: stateId(accountId),
       ...clone(commit.state),
     })
-    for (const item of byId.values()) outboxStore.put(item)
+    for (const id of changed) outboxStore.put(byId.get(id)!)
     await transactionResult(tx)
     return true
   }

@@ -1069,6 +1069,155 @@ describe("ActivitySyncExecutor batched downloads", () => {
     expect(library.getSnapshot().activities).toHaveLength(2)
   })
 
+  test("uploads a re-import whose download was only planned when its tombstone arrived", async () => {
+    const [x, y] = [HASHES[0]!, HASHES[1]!]
+    const library = createActivityLibrary(
+      createMemoryActivityLibraryRepository([])
+    )
+    const repository = createMemorySyncRepository({})
+    const controller = new AbortController()
+    const firstPage = new Map<number, ManifestPage>([
+      [
+        0,
+        {
+          activities: [meta(x), meta(y)],
+          deletions: [],
+          cursor: 9,
+          hasMore: false,
+        },
+      ],
+    ])
+
+    // The first sync plans both downloads and dies before storing either.
+    await createActivitySyncExecutor({
+      repository,
+      library,
+      transport: transportFor(firstPage, {
+        download: async () => {
+          controller.abort()
+          throw controller.signal.reason
+        },
+      }),
+      owner: "first-run",
+      random: () => 0,
+      signal: controller.signal,
+    })
+      .run()
+      .catch(() => undefined)
+    expect((await repository.loadState())?.receivedHashes).toEqual([x, y])
+
+    // X is deleted elsewhere; Y keeps failing, so the cursor stays at zero.
+    const later = new Map<number, ManifestPage>([
+      [
+        0,
+        {
+          activities: [meta(y)],
+          deletions: [{ contentHash: x, deletedAt: 8 }],
+          cursor: 9,
+          hasMore: false,
+        },
+      ],
+    ])
+    const uploads: string[] = []
+    let runs = 1
+    const run = () =>
+      createActivitySyncExecutor({
+        repository,
+        library,
+        transport: transportFor(later, {
+          download: async () => {
+            throw new Error("body unavailable")
+          },
+          upload: async (value) => {
+            uploads.push(value.contentHash ?? "")
+          },
+        }),
+        owner: `run-${runs}`,
+        random: () => 0,
+        now: () => Date.now() + runs++ * 60 * 60_000,
+      }).run()
+
+    const held = await run()
+    expect(held.state.cursor).toBe(0)
+    // Nothing of X was ever stored here, so its record is over.
+    expect(held.state.receivedHashes).toEqual([y])
+
+    // The user imports the file X; it is theirs and must be kept.
+    await library.dispatch({
+      type: "import",
+      operationId: "reimport",
+      activities: [activity("reimported", x)],
+    })
+    await run()
+    await run()
+
+    expect(uploads).toContain(x)
+    expect(
+      library.getSnapshot().activities.map(({ contentHash }) => contentHash)
+    ).toEqual([x])
+  })
+
+  test("retires a rejected planned row left under an old library revision", async () => {
+    const local = activity("local-a", "9".repeat(64))
+    const library = createActivityLibrary(
+      createMemoryActivityLibraryRepository([local])
+    )
+    const repository = createMemorySyncRepository({})
+    const stale = await repository.enqueueOutbox({
+      dedupeKey: `activity:download:${HASHES[0]}:0:1`,
+      operation: "download",
+      payload: {
+        kind: "download",
+        intentId: "stale",
+        contentHash: HASHES[0],
+        remote: meta(HASHES[0]!),
+        libraryRevision: 0,
+      },
+    })
+    const [claimed] = await repository.claimOutbox({
+      now: Date.now(),
+      leaseMs: 1_000,
+      owner: "old-run",
+      ids: [stale.id],
+      limit: 1,
+    })
+    await repository.failOutbox(claimed!.id, claimed!.leaseId!, {
+      code: "rejected",
+      message: "rejected",
+      retryable: false,
+      failedAt: Date.now(),
+    })
+    expect(summarizeSyncOutbox(await repository.loadOutbox())).toMatchObject({
+      permanentCount: 1,
+    })
+
+    await createActivitySyncExecutor({
+      repository,
+      library,
+      transport: transportFor(
+        new Map([
+          [
+            0,
+            {
+              activities: [meta(local.contentHash!)],
+              deletions: [],
+              cursor: 3,
+              hasMore: false,
+            },
+          ],
+        ])
+      ),
+      owner: "test-executor",
+      random: () => 0,
+    }).run()
+
+    // Nothing can retry or clear that row any more; it must not hold the
+    // status on an error forever.
+    expect(summarizeSyncOutbox(await repository.loadOutbox())).toMatchObject({
+      permanentCount: 0,
+    })
+  })
+
   test("retires only stale planned rows, never device-originated ones", async () => {
     const local = activity("local-a", "9".repeat(64))
     const library = createActivityLibrary(
