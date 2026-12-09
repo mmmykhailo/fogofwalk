@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import type { ParsedActivity } from "~/types/activities"
-import { mergeUniqueDistanceStats } from "./mapStore"
+import { carryUniqueDistances, mergeUniqueDistanceStats } from "./mapStore"
 
 function activity(
   id: string,
@@ -40,6 +40,39 @@ function activity(
     },
   }
 }
+
+describe("carryUniqueDistances", () => {
+  const withUnique = (source: ParsedActivity, uniqueDistanceKm: number) => ({
+    ...source,
+    stats: { ...source.stats, uniqueDistanceKm },
+  })
+
+  test("keeps projected values when a commit for another activity arrives", () => {
+    // The library still holds the records it loaded: A at 4 km.
+    const loadedA = activity("a")
+    const loadedB = activity("b")
+    // The projection has since worked out that A overlaps B.
+    const shown = [withUnique(loadedA, 0.4), loadedB]
+    // An unrelated activity C is committed; A and B are the same records.
+    const added = activity("c")
+
+    const next = carryUniqueDistances([loadedA, loadedB, added], shown, [added])
+
+    expect(next.map(({ stats }) => stats.uniqueDistanceKm)).toEqual([0.4, 4, 4])
+    expect(next[0]!.coordinates).toBe(loadedA.coordinates)
+    expect(next[1]).toBe(loadedB)
+    expect(next[2]).toBe(added)
+  })
+
+  test("takes a stored record's own value over the one shown before", () => {
+    const shown = [withUnique(activity("a"), 0.4)]
+    const replaced = withUnique(activity("a"), 3)
+
+    const [next] = carryUniqueDistances([replaced], shown, [replaced])
+
+    expect(next).toBe(replaced)
+  })
+})
 
 describe("mergeUniqueDistanceStats", () => {
   test("preserves current metadata and nested geometry while applying distance", () => {

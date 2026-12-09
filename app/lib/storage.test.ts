@@ -20,9 +20,13 @@ import {
   loadActivitySummaries,
   migrateStoredActivity,
   saveActivities,
+  currentUniqueDistances,
+  loadUniqueDistanceState,
+  saveUniqueDistances,
   type StoredActivity,
 } from "./storage"
 import { createIndexedDbActivityLibraryRepository } from "./activities/repository"
+import { createActivityLibrary } from "./activities/library"
 
 type StoreName =
   | "activities"
@@ -175,7 +179,10 @@ class FakeTransaction {
   private completeIfIdle(): void {
     if (this.pending !== 0 || this.completionQueued || this.aborted) return
     this.completionQueued = true
-    queueMicrotask(() => {
+    // A real transaction stays open through the microtasks that follow a
+    // request callback and commits in a later task, so code may await its
+    // reads and then issue writes or attach `oncomplete`.
+    setTimeout(() => {
       if (this.aborted) return
       if (this.pending !== 0) {
         this.completionQueued = false
@@ -186,7 +193,7 @@ class FakeTransaction {
         this.db.stores.set(name as StoreName, store)
       }
       this.oncomplete?.()
-    })
+    }, 0)
   }
 }
 
@@ -436,6 +443,142 @@ describe("activity summary storage recovery", () => {
       coverageRevision: 6,
     })
     expect(fakeIndexedDb.database!.metrics.activityGetAll).toBe(0)
+  })
+
+  test("commits against the loaded snapshot without reading the library back", async () => {
+    await saveActivities([activity("first", 100)])
+    const library = createActivityLibrary(
+      createIndexedDbActivityLibraryRepository()
+    )
+    await library.initialize()
+    fakeIndexedDb.database!.resetMetrics()
+
+    // Imports, deletes and sync pages each commit. Each one must cost its
+    // own delta, not another full read of every stored route.
+    for (const [index, id] of ["second", "third", "fourth"].entries()) {
+      await library.dispatch({
+        type: "import",
+        operationId: `op-${id}`,
+        activities: [activity(id, 200 + index)],
+      })
+    }
+    expect(fakeIndexedDb.database!.metrics.activityGetAll).toBe(0)
+    expect(library.getSnapshot().activities.map(({ id }) => id)).toEqual([
+      "first",
+      "second",
+      "third",
+      "fourth",
+    ])
+
+    // What reached storage is the same library a fresh load sees.
+    const stored = await createIndexedDbActivityLibraryRepository().load()
+    expect(stored.revision).toBe(library.getSnapshot().revision)
+    expect(stored.activities.map(({ id }) => id).sort()).toEqual([
+      "first",
+      "fourth",
+      "second",
+      "third",
+    ])
+    expect([
+      ...fakeIndexedDb.database!.raw("activity-summaries").keys(),
+    ]).toHaveLength(4)
+  })
+
+  test("stores the unique distances in the marker so a reader need not load geometry", async () => {
+    const first = activity("first", 100)
+    const second = activity("second", 200)
+    await saveActivities([first, second])
+    const projected = [
+      { ...first, stats: { ...first.stats, uniqueDistanceKm: 0.4 } },
+      second,
+    ]
+    await expect(
+      saveUniqueDistances(projected, { changedActivityIds: ["first"] })
+    ).resolves.toMatchObject({ status: "saved" })
+    fakeIndexedDb.database!.resetMetrics()
+
+    const state = await loadUniqueDistanceState()
+    // A tab still holding the records it loaded earlier gets stored values.
+    expect(
+      currentUniqueDistances([first, second], state, state!.coverageRevision)
+    ).toEqual(
+      new Map([
+        ["first", 0.4],
+        ["second", 1],
+      ])
+    )
+    expect(fakeIndexedDb.database!.metrics.activityGetAll).toBe(0)
+  })
+
+  test("stores nothing of a commit whose outbox factory fails", async () => {
+    await saveActivities([activity("first", 100)])
+    const library = createActivityLibrary(
+      createIndexedDbActivityLibraryRepository()
+    )
+    const before = await library.initialize()
+
+    await expect(
+      library.dispatch(
+        {
+          type: "applyRemote",
+          operationId: "batch",
+          changes: [{ type: "upsert", activity: activity("remote", 200) }],
+        },
+        {
+          // Evaluated after the activity puts are queued.
+          outbox: () => {
+            throw new Error("the outbox could not be planned")
+          },
+        }
+      )
+    ).rejects.toThrow()
+
+    // Give a transaction that was left to finish by itself time to do so.
+    await new Promise((resolve) => setTimeout(resolve, 10))
+
+    // Activities stored without the work that was meant to go with them.
+    const database = fakeIndexedDb.database!
+    expect(database.raw("activities").has("remote")).toBe(false)
+    expect(database.raw("activity-summaries").has("remote")).toBe(false)
+    const stored = await createIndexedDbActivityLibraryRepository().load()
+    expect(stored.revision).toBe(before.revision)
+  })
+
+  test("falls back to stored activities when another writer moved the revision", async () => {
+    await saveActivities([activity("first", 100)])
+    const library = createActivityLibrary(
+      createIndexedDbActivityLibraryRepository()
+    )
+    const before = await library.initialize()
+
+    // Another tab commits; this tab's snapshot is now behind storage.
+    await createIndexedDbActivityLibraryRepository().commit(
+      {
+        type: "import",
+        operationId: "other-tab",
+        activities: [activity("elsewhere", 300)],
+      },
+      before.revision
+    )
+
+    await library.dispatch({
+      type: "import",
+      operationId: "this-tab",
+      activities: [activity("here", 400)],
+    })
+
+    const stored = await createIndexedDbActivityLibraryRepository().load()
+    expect(stored.activities.map(({ id }) => id).sort()).toEqual([
+      "elsewhere",
+      "first",
+      "here",
+    ])
+    expect(
+      library
+        .getSnapshot()
+        .activities.map(({ id }) => id)
+        .sort()
+    ).toEqual(["elsewhere", "first", "here"])
   })
 
   test("repairs an orphan and missing summary when counts still match", async () => {

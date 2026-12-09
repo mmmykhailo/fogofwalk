@@ -45,6 +45,13 @@ export interface UniqueDistanceState {
   activityIds: string[]
   /** Activity membership/geometry revision represented by the marker. */
   coverageRevision: number
+  /**
+   * The values the marker vouches for, by activity id. A reader that skips
+   * the computation takes them from here: its snapshot may have been loaded
+   * before another tab stored these, and reading them back from the
+   * activities store would pull every route's geometry.
+   */
+  distancesKm: Record<string, number>
 }
 
 export type UniqueDistanceSaveResult =
@@ -62,9 +69,15 @@ export interface SaveUniqueDistancesOptions {
   coverageRevision?: number
   /** Compatibility cleanup for callers that still pass a deleted id. */
   deletedActivityId?: string
+  /**
+   * When given, only these activities are rewritten. The saved marker still
+   * lists every activity passed in, so unchanged records keep their geometry
+   * untouched on disk.
+   */
+  changedActivityIds?: readonly string[]
 }
 
-const UNIQUE_DISTANCE_VERSION = 3
+const UNIQUE_DISTANCE_VERSION = 4
 const START_SUN_PHASES = [
   "before_sunrise",
   "daylight",
@@ -652,9 +665,31 @@ export function areUniqueDistancesCurrent(
   ) {
     return false
   }
+  const distancesKm: unknown = state.distancesKm
+  if (distancesKm === null || typeof distancesKm !== "object") return false
   const activityIds = activities.map((activity) => activity.id).sort()
   const savedIds = [...state.activityIds].sort()
-  return activities.every((_, index) => activityIds[index] === savedIds[index])
+  return activities.every(
+    (activity, index) =>
+      activityIds[index] === savedIds[index] &&
+      Number.isFinite((distancesKm as Record<string, unknown>)[activity.id])
+  )
+}
+
+/**
+ * The stored unique distances for exactly this library coverage, or null when
+ * the marker does not cover it and the values must be computed.
+ */
+export function currentUniqueDistances(
+  activities: ParsedActivity[],
+  state: UniqueDistanceState | null,
+  coverageRevision?: number
+): Map<string, number> | null {
+  if (!state || !areUniqueDistancesCurrent(activities, state, coverageRevision))
+    return null
+  return new Map(
+    activities.map((activity) => [activity.id, state.distancesKm[activity.id]!])
+  )
 }
 
 /** Atomically persists recalculated values, their marker, and an optional deletion. */
@@ -701,7 +736,13 @@ export async function saveUniqueDistances(
     if (options.deletedActivityId) {
       activityStore.delete(options.deletedActivityId)
     }
-    for (const activity of activities) activityStore.put(activity)
+    const changedIds = options.changedActivityIds
+      ? new Set(options.changedActivityIds)
+      : null
+    for (const activity of activities) {
+      if (!changedIds || changedIds.has(activity.id))
+        activityStore.put(activity)
+    }
     const revision = options.coverageRevision ?? actualCoverageRevision ?? 0
     tx.objectStore("prefs").put({
       key: "uniqueDistanceState",
@@ -709,6 +750,12 @@ export async function saveUniqueDistances(
         version: UNIQUE_DISTANCE_VERSION,
         coverageRevision: revision,
         activityIds: activities.map((activity) => activity.id).sort(),
+        distancesKm: Object.fromEntries(
+          activities.map((activity) => [
+            activity.id,
+            activity.stats.uniqueDistanceKm,
+          ])
+        ),
       } satisfies UniqueDistanceState,
     } satisfies PrefEntry)
     await waitForTransaction(tx)

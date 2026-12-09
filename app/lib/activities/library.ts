@@ -24,40 +24,45 @@ import { activityToSummary, isActivitySummary } from "~/lib/storage"
 const CHANNEL_NAME = "fogofwalk:activity-library"
 const LOCK_NAME = "fogofwalk:activity-library-write"
 
-function cloneSnapshot(snapshot: LibrarySnapshot): LibrarySnapshot {
-  const activities =
-    typeof structuredClone === "function"
-      ? structuredClone([...snapshot.activities])
-      : JSON.parse(JSON.stringify(snapshot.activities))
-  return {
-    revision: snapshot.revision,
-    coverageRevision: snapshot.coverageRevision,
-    activities: Object.freeze(
-      (activities as ParsedActivity[]).map((activity) =>
-        freezeActivity(activity)
-      )
-    ) as LibrarySnapshot["activities"],
-  }
-}
-
 function freezeActivity(activity: ParsedActivity): ParsedActivity {
+  // `stats` is frozen too: records are shared by every consumer, and a value
+  // written in place would change the canonical library behind its revision.
+  if (activity.stats && !Object.isFrozen(activity.stats)) {
+    Object.freeze(activity.stats)
+  }
   return Object.isFrozen(activity) ? activity : Object.freeze(activity)
 }
 
-/** Keep the canonical full snapshot structurally shared across metadata edits. */
+/**
+ * Hand out the canonical snapshot without copying geometry.
+ *
+ * Committed activities are immutable: every record is frozen and its geometry
+ * arrays are never edited in place, so the library, its listeners, and callers
+ * share one copy. Deep-cloning here used to duplicate the whole library several
+ * times per load and commit, which is enough to get the page killed on iOS.
+ */
 function shareSnapshot(snapshot: LibrarySnapshot): LibrarySnapshot {
   return {
     revision: snapshot.revision,
     coverageRevision: snapshot.coverageRevision,
-    activities: Object.freeze(
-      snapshot.activities.map((activity) => freezeActivity(activity))
-    ),
+    activities: Object.isFrozen(snapshot.activities)
+      ? snapshot.activities
+      : Object.freeze(
+          snapshot.activities.map((activity) => freezeActivity(activity))
+        ),
   }
 }
 
+/** Detach the change envelope; its activity records stay shared and frozen. */
 function cloneChange(change: LibraryChange): LibraryChange {
-  if (typeof structuredClone === "function") return structuredClone(change)
-  return JSON.parse(JSON.stringify(change)) as LibraryChange
+  return {
+    ...change,
+    added: change.added.map(freezeActivity),
+    updated: change.updated.map(freezeActivity),
+    removed: change.removed.map(freezeActivity),
+    duplicates: change.duplicates.map((duplicate) => ({ ...duplicate })),
+    domains: { ...change.domains },
+  }
 }
 
 function cloneSummarySnapshot(
@@ -220,11 +225,61 @@ function reconcileMetadataCommit(
   }
 }
 
+/**
+ * Whether two versions of a record are the same commit of it.
+ *
+ * `stats.uniqueDistanceKm` is left out: it is a derived value stored without
+ * a revision, and the copy in memory is not refreshed when it is saved. With
+ * it in the comparison, a reload after another tab's commit would report
+ * every activity whose value has moved this session as updated, and an
+ * update makes the fog rebuild from scratch instead of appending.
+ */
 function sameActivity(
   first: LibrarySnapshot["activities"][number],
   second: LibrarySnapshot["activities"][number]
 ): boolean {
-  return JSON.stringify(first) === JSON.stringify(second)
+  if (first === second) return true
+  // Fields a stored record is given defaults for when it is read back; the
+  // copy in memory may simply not have the key yet.
+  const sameMetadata =
+    first.name === second.name &&
+    (first.isPublic ?? false) === (second.isPublic ?? false) &&
+    first.activityType === second.activityType &&
+    first.startSunPhase === second.startSunPhase &&
+    (first.startedAtMs ?? null) === (second.startedAtMs ?? null)
+  // The content hash is the geometry identity, so two records that share one
+  // have the same coordinates and only the small fields are compared. This
+  // keeps a reload from serializing every route twice on the main thread.
+  // Those fields still matter: a download merged into an existing record in
+  // another tab replaces its `stats` and `laps`.
+  // The hash does not cover timestamps, so their shape is compared by length
+  // only, without serializing them.
+  if (first.contentHash && second.contentHash) {
+    const small = (activity: LibrarySnapshot["activities"][number]) =>
+      JSON.stringify({
+        format: activity.format,
+        laps: activity.laps,
+        stats: { ...activity.stats, uniqueDistanceKm: 0 },
+        paths: activity.paths?.map((path) => path.length) ?? null,
+        pointTimestamps: activity.pointTimestamps?.length ?? null,
+        pathTimestamps:
+          activity.pathTimestamps?.map((timestamps) => timestamps.length) ??
+          null,
+      })
+    return (
+      first.contentHash === second.contentHash &&
+      sameMetadata &&
+      small(first) === small(second)
+    )
+  }
+  if (!sameMetadata) return false
+  const comparable = (activity: LibrarySnapshot["activities"][number]) =>
+    JSON.stringify({
+      ...activity,
+      isPublic: activity.isPublic ?? false,
+      stats: { ...activity.stats, uniqueDistanceKm: 0 },
+    })
+  return comparable(first) === comparable(second)
 }
 
 function changeBetween(
@@ -412,10 +467,32 @@ export function createActivityLibrary(
     return true
   }
 
+  /**
+   * Reload after another tab moved the revision under a commit of ours, and
+   * tell listeners what that tab changed.
+   *
+   * The retried commit reports only its own delta. Without this, whatever the
+   * other tab added reaches the map (which projects the whole snapshot) but
+   * not consumers that follow changes: the fog would append one route, miss
+   * the rest, and be cached as complete for all of them. The other tab's own
+   * notice does not repair it, because by then the revision already matches.
+   */
+  async function adoptExternalSnapshot(): Promise<void> {
+    const previous = snapshot
+    const next = shareSnapshot(await repository.load())
+    snapshot = next
+    summarySnapshot = null
+    if (!previous || next.revision === previous.revision) return
+    const change = changeBetween(previous, next)
+    for (const listener of listeners) {
+      listener(shareSnapshot(next), cloneChange(change))
+    }
+  }
+
   async function refresh(): Promise<void> {
     if (refreshPromise) return refreshPromise
     refreshPromise = enqueue(async () => {
-      const next = cloneSnapshot(await repository.load())
+      const next = shareSnapshot(await repository.load())
       if (!snapshot || next.revision > snapshot.revision) {
         const previous = snapshot
         snapshot = next
@@ -423,7 +500,7 @@ export function createActivityLibrary(
         if (previous) {
           const change = changeBetween(previous, next)
           for (const listener of listeners) {
-            listener(cloneSnapshot(next), cloneChange(change))
+            listener(shareSnapshot(next), cloneChange(change))
           }
         }
       }
@@ -563,10 +640,10 @@ export function createActivityLibrary(
   async function initialize(): Promise<LibrarySnapshot> {
     return enqueue(async () => {
       if (!snapshot) {
-        snapshot = cloneSnapshot(await repository.load())
+        snapshot = shareSnapshot(await repository.load())
         summarySnapshot = null
       }
-      return cloneSnapshot(snapshot)
+      return shareSnapshot(snapshot)
     })
   }
 
@@ -595,7 +672,7 @@ export function createActivityLibrary(
         "The activity library has not finished loading."
       )
     }
-    return cloneSnapshot(snapshot)
+    return shareSnapshot(snapshot)
   }
 
   function getSummarySnapshot(): LibrarySummarySnapshot {
@@ -639,8 +716,7 @@ export function createActivityLibrary(
         if (!isActivityLibraryConflictError(error) || attempt >= 2) {
           throw error
         }
-        snapshot = cloneSnapshot(await repository.load())
-        summarySnapshot = null
+        await adoptExternalSnapshot()
         return null
       })
       if (!metadata) continue
@@ -655,7 +731,7 @@ export function createActivityLibrary(
       }
       return {
         commit: {
-          snapshot: cloneSnapshot(commit.snapshot),
+          snapshot: shareSnapshot(commit.snapshot),
           change: cloneChange(commit.change),
         },
         metadata: {
@@ -675,7 +751,7 @@ export function createActivityLibrary(
     options: ActivityLibraryCommitOptions = {}
   ): Promise<LibraryCommit> {
     return enqueue(async () => {
-      if (!snapshot) snapshot = cloneSnapshot(await repository.load())
+      if (!snapshot) snapshot = shareSnapshot(await repository.load())
 
       if (command.type === "updateMetadata") {
         const { commit } = await dispatchFullMetadata(command, options)
@@ -687,21 +763,21 @@ export function createActivityLibrary(
         attempt++
         const base = snapshot!
         const commit = await withWriteLock(() =>
-          repository.commit(command, base.revision, options)
+          repository.commit(command, base.revision, options, base)
         ).catch(async (error: unknown) => {
           if (!isActivityLibraryConflictError(error) || attempt >= 2) {
             throw error
           }
-          snapshot = cloneSnapshot(await repository.load())
+          await adoptExternalSnapshot()
           return null
         })
         if (!commit) continue
 
-        snapshot = cloneSnapshot(commit.snapshot)
+        snapshot = shareSnapshot(commit.snapshot)
         // `change` is already detached by the repository. The local object is
         // kept separate from the returned commit so listeners cannot mutate it.
         for (const listener of listeners) {
-          listener(cloneSnapshot(commit.snapshot), cloneChange(commit.change))
+          listener(shareSnapshot(commit.snapshot), cloneChange(commit.change))
         }
         channel?.postMessage({
           kind: "revision",
@@ -709,7 +785,7 @@ export function createActivityLibrary(
           coverageRevision: commit.snapshot.coverageRevision,
         })
         return {
-          snapshot: cloneSnapshot(commit.snapshot),
+          snapshot: shareSnapshot(commit.snapshot),
           change: cloneChange(commit.change),
         }
       }
