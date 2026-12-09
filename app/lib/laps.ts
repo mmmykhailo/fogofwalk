@@ -31,7 +31,7 @@ export function lapSubtitle(
  * `filterPhotosForActivity`) can render a lap without any of it knowing laps exist.
  *
  * Render path only. This must never reach `mapStore.activities`, `saveActivities`,
- * `populateUniqueDistances` or the fog worker — its id is synthetic, so e.g.
+ * the unique-distance projection or the fog worker — its id is synthetic, so e.g.
  * `deleteActivity` on it would be a silent no-op.
  */
 export function buildLapActivity(
