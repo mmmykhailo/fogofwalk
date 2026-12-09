@@ -2,6 +2,12 @@
 
 All notable changes to Fog of Walk are documented here.
 
+## [0.11.1] - 2026-12-09
+
+### Changed
+
+- share library snapshots without download batching (#49)
+
 ## [0.11.0] - 2026-12-07
 
 ### Changed
