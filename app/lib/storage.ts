@@ -75,6 +75,12 @@ export interface SaveUniqueDistancesOptions {
    * untouched on disk.
    */
   changedActivityIds?: readonly string[]
+  /**
+   * The library revision the activities were read at. While library-meta
+   * still has it, the records are written as given; otherwise each stored
+   * record is patched, since another commit may have replaced it.
+   */
+  revision?: number
 }
 
 const UNIQUE_DISTANCE_VERSION = 4
@@ -711,7 +717,8 @@ export async function saveUniqueDistances(
     const activityStore = tx.objectStore("activities")
     const metaStore = tx.objectStore("library-meta")
     const rawMeta = await promisifyRequest<
-      { key?: unknown; coverageRevision?: unknown } | undefined
+      | { key?: unknown; revision?: unknown; coverageRevision?: unknown }
+      | undefined
     >(metaStore.get("library"))
     const actualCoverageRevision =
       typeof rawMeta?.coverageRevision === "number" &&
@@ -739,9 +746,34 @@ export async function saveUniqueDistances(
     const changedIds = options.changedActivityIds
       ? new Set(options.changedActivityIds)
       : null
-    for (const activity of activities) {
-      if (!changedIds || changedIds.has(activity.id))
-        activityStore.put(activity)
+    const changed = activities.filter(
+      (activity) => !changedIds || changedIds.has(activity.id)
+    )
+    if (
+      options.revision !== undefined &&
+      rawMeta?.revision === options.revision
+    ) {
+      for (const activity of changed) activityStore.put(activity)
+    } else {
+      // A commit since the snapshot (a sync merge, say) can replace a record's
+      // stats, laps, or metadata without moving the coverage revision. Patch
+      // what is stored instead of putting the older copy back. This reads the
+      // records' geometry, so it is kept off the common, unchanged path.
+      await Promise.all(
+        changed.map(async (activity) => {
+          const stored = await promisifyRequest<ParsedActivity | undefined>(
+            activityStore.get(activity.id)
+          )
+          if (!stored) return
+          activityStore.put({
+            ...stored,
+            stats: {
+              ...stored.stats,
+              uniqueDistanceKm: activity.stats.uniqueDistanceKm,
+            },
+          })
+        })
+      )
     }
     const revision = options.coverageRevision ?? actualCoverageRevision ?? 0
     tx.objectStore("prefs").put({

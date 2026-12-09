@@ -510,6 +510,62 @@ describe("activity summary storage recovery", () => {
     expect(fakeIndexedDb.database!.metrics.activityGetAll).toBe(0)
   })
 
+  test("keeps a record another commit replaced while unique distances were computed", async () => {
+    const first = activity("first", 100)
+    await saveActivities([first])
+    // A same-coverage commit (a sync merge, say) replaces the record's stats
+    // after the projection took its snapshot.
+    const merged = {
+      ...first,
+      name: "merged",
+      stats: { ...first.stats, elevationGainM: 120 },
+    }
+    fakeIndexedDb.database!.raw("activities").set("first", merged)
+    const projected = [
+      { ...first, stats: { ...first.stats, uniqueDistanceKm: 0.4 } },
+    ]
+    await expect(
+      saveUniqueDistances(projected, { changedActivityIds: ["first"] })
+    ).resolves.toMatchObject({ status: "saved" })
+
+    const stored = fakeIndexedDb
+      .database!.raw("activities")
+      .get("first") as ParsedActivity
+    expect(stored.name).toBe("merged")
+    expect(stored.stats.elevationGainM).toBe(120)
+    expect(stored.stats.uniqueDistanceKm).toBe(0.4)
+  })
+
+  test("writes the projected records as given while the library revision holds", async () => {
+    const first = activity("first", 100)
+    await saveActivities([first])
+    fakeIndexedDb.database!.raw("library-meta").set("library", {
+      key: "library",
+      revision: 7,
+      coverageRevision: 3,
+    })
+    // Differs from the projection only so the test can tell which was written.
+    fakeIndexedDb.database!.raw("activities").set("first", {
+      ...first,
+      name: "stored",
+    })
+    const projected = {
+      ...first,
+      stats: { ...first.stats, uniqueDistanceKm: 0.4 },
+    }
+    await expect(
+      saveUniqueDistances([projected], {
+        coverageRevision: 3,
+        changedActivityIds: ["first"],
+        revision: 7,
+      })
+    ).resolves.toMatchObject({ status: "saved" })
+
+    expect(fakeIndexedDb.database!.raw("activities").get("first")).toEqual(
+      projected
+    )
+  })
+
   test("stores nothing of a commit whose outbox factory fails", async () => {
     await saveActivities([activity("first", 100)])
     const library = createActivityLibrary(

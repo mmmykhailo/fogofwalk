@@ -485,7 +485,13 @@ export function createActivityLibrary(
     if (!previous || next.revision === previous.revision) return
     const change = changeBetween(previous, next)
     for (const listener of listeners) {
-      listener(shareSnapshot(next), cloneChange(change))
+      try {
+        listener(shareSnapshot(next), cloneChange(change))
+      } catch (error) {
+        // A failing consumer must not turn a retryable conflict into a
+        // failed import or delete.
+        console.warn("[library] listener failed after a conflict:", error)
+      }
     }
   }
 

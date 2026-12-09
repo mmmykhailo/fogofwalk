@@ -269,6 +269,7 @@ export function createUniqueDistanceProjection(
           .map((activity) => activity.id)
         const result = await save(projected, {
           coverageRevision: snapshot.coverageRevision,
+          revision: snapshot.revision,
           changedActivityIds,
         })
         if (result.status === "stale") continue
