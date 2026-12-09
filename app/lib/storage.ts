@@ -45,6 +45,13 @@ export interface UniqueDistanceState {
   activityIds: string[]
   /** Activity membership/geometry revision represented by the marker. */
   coverageRevision: number
+  /**
+   * The values the marker vouches for, by activity id. A reader that skips
+   * the computation takes them from here: its snapshot may have been loaded
+   * before another tab stored these, and reading them back from the
+   * activities store would pull every route's geometry.
+   */
+  distancesKm: Record<string, number>
 }
 
 export type UniqueDistanceSaveResult =
@@ -62,9 +69,21 @@ export interface SaveUniqueDistancesOptions {
   coverageRevision?: number
   /** Compatibility cleanup for callers that still pass a deleted id. */
   deletedActivityId?: string
+  /**
+   * When given, only these activities are rewritten. The saved marker still
+   * lists every activity passed in, so unchanged records keep their geometry
+   * untouched on disk.
+   */
+  changedActivityIds?: readonly string[]
+  /**
+   * The library revision the activities were read at. While library-meta
+   * still has it, the records are written as given; otherwise each stored
+   * record is patched, since another commit may have replaced it.
+   */
+  revision?: number
 }
 
-const UNIQUE_DISTANCE_VERSION = 3
+const UNIQUE_DISTANCE_VERSION = 4
 const START_SUN_PHASES = [
   "before_sunrise",
   "daylight",
@@ -652,9 +671,31 @@ export function areUniqueDistancesCurrent(
   ) {
     return false
   }
+  const distancesKm: unknown = state.distancesKm
+  if (distancesKm === null || typeof distancesKm !== "object") return false
   const activityIds = activities.map((activity) => activity.id).sort()
   const savedIds = [...state.activityIds].sort()
-  return activities.every((_, index) => activityIds[index] === savedIds[index])
+  return activities.every(
+    (activity, index) =>
+      activityIds[index] === savedIds[index] &&
+      Number.isFinite((distancesKm as Record<string, unknown>)[activity.id])
+  )
+}
+
+/**
+ * The stored unique distances for exactly this library coverage, or null when
+ * the marker does not cover it and the values must be computed.
+ */
+export function currentUniqueDistances(
+  activities: ParsedActivity[],
+  state: UniqueDistanceState | null,
+  coverageRevision?: number
+): Map<string, number> | null {
+  if (!state || !areUniqueDistancesCurrent(activities, state, coverageRevision))
+    return null
+  return new Map(
+    activities.map((activity) => [activity.id, state.distancesKm[activity.id]!])
+  )
 }
 
 /** Atomically persists recalculated values, their marker, and an optional deletion. */
@@ -676,7 +717,8 @@ export async function saveUniqueDistances(
     const activityStore = tx.objectStore("activities")
     const metaStore = tx.objectStore("library-meta")
     const rawMeta = await promisifyRequest<
-      { key?: unknown; coverageRevision?: unknown } | undefined
+      | { key?: unknown; revision?: unknown; coverageRevision?: unknown }
+      | undefined
     >(metaStore.get("library"))
     const actualCoverageRevision =
       typeof rawMeta?.coverageRevision === "number" &&
@@ -701,7 +743,38 @@ export async function saveUniqueDistances(
     if (options.deletedActivityId) {
       activityStore.delete(options.deletedActivityId)
     }
-    for (const activity of activities) activityStore.put(activity)
+    const changedIds = options.changedActivityIds
+      ? new Set(options.changedActivityIds)
+      : null
+    const changed = activities.filter(
+      (activity) => !changedIds || changedIds.has(activity.id)
+    )
+    if (
+      options.revision !== undefined &&
+      rawMeta?.revision === options.revision
+    ) {
+      for (const activity of changed) activityStore.put(activity)
+    } else {
+      // A commit since the snapshot (a sync merge, say) can replace a record's
+      // stats, laps, or metadata without moving the coverage revision. Patch
+      // what is stored instead of putting the older copy back. This reads the
+      // records' geometry, so it is kept off the common, unchanged path.
+      await Promise.all(
+        changed.map(async (activity) => {
+          const stored = await promisifyRequest<ParsedActivity | undefined>(
+            activityStore.get(activity.id)
+          )
+          if (!stored) return
+          activityStore.put({
+            ...stored,
+            stats: {
+              ...stored.stats,
+              uniqueDistanceKm: activity.stats.uniqueDistanceKm,
+            },
+          })
+        })
+      )
+    }
     const revision = options.coverageRevision ?? actualCoverageRevision ?? 0
     tx.objectStore("prefs").put({
       key: "uniqueDistanceState",
@@ -709,6 +782,12 @@ export async function saveUniqueDistances(
         version: UNIQUE_DISTANCE_VERSION,
         coverageRevision: revision,
         activityIds: activities.map((activity) => activity.id).sort(),
+        distancesKm: Object.fromEntries(
+          activities.map((activity) => [
+            activity.id,
+            activity.stats.uniqueDistanceKm,
+          ])
+        ),
       } satisfies UniqueDistanceState,
     } satisfies PrefEntry)
     await waitForTransaction(tx)

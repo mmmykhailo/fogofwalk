@@ -49,10 +49,17 @@ interface StoredLibraryMeta {
 export interface ActivityLibraryRepository {
   load(): Promise<LibrarySnapshot>
   loadSummarySnapshot(): Promise<LibrarySummarySnapshot>
+  /**
+   * `base` is the caller's canonical snapshot at `expectedRevision`. When it
+   * is given, the repository checks the stored revision and applies the
+   * command to `base` instead of reading every stored activity back: a commit
+   * then costs its own delta, not the whole library.
+   */
   commit(
     command: LibraryCommand,
     expectedRevision: number,
-    options?: ActivityLibraryCommitOptions
+    options?: ActivityLibraryCommitOptions,
+    base?: LibrarySnapshot
   ): Promise<LibraryCommit>
   commitMetadata(
     command: Extract<LibraryCommand, { type: "updateMetadata" }>,
@@ -82,20 +89,31 @@ function clone<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T
 }
 
+/**
+ * Freeze repository-owned records into a snapshot without copying them.
+ *
+ * Callers pass records nobody else can mutate: fresh IndexedDB results, records
+ * already frozen by an earlier snapshot, or detached copies of command input.
+ * Geometry is therefore shared between consecutive snapshots instead of being
+ * deep-cloned on every load and commit.
+ */
 function immutableSnapshot(
   revision: LibraryRevision,
   coverageRevision: LibraryRevision,
   activities: ParsedActivity[]
 ): LibrarySnapshot {
-  // Clone before freezing so callers cannot mutate repository-owned records.
-  const records = clone(activities)
   return {
     revision,
     coverageRevision,
-    activities: Object.freeze(
-      records.map((activity) => Object.freeze(activity))
-    ),
+    activities: Object.freeze(activities.map(freezeRecord)),
   }
+}
+
+function freezeRecord(activity: ParsedActivity): ParsedActivity {
+  if (activity.stats && !Object.isFrozen(activity.stats)) {
+    Object.freeze(activity.stats)
+  }
+  return Object.isFrozen(activity) ? activity : Object.freeze(activity)
 }
 
 function findByHash(activities: ParsedActivity[], contentHash: string) {
@@ -289,7 +307,7 @@ function applyRemote(
       }
       if (!sameActivity(current, merged)) {
         activities[index] = merged
-        updated.push(clone(merged))
+        updated.push(merged)
         if (
           current.contentHash &&
           incoming.contentHash &&
@@ -308,7 +326,7 @@ function applyRemote(
       continue
     }
     activities.push(incoming)
-    added.push(clone(incoming))
+    added.push(incoming)
     domains.membership = true
     domains.geometry = true
   }
@@ -420,7 +438,7 @@ function applyMetadata(
     }
     if (!next) continue
     activities[index] = next
-    updated.push(clone(next))
+    updated.push(next)
   }
 }
 
@@ -474,7 +492,9 @@ export function applyLibraryCommand(
   current: LibrarySnapshot,
   command: LibraryCommand
 ): LibraryCommit {
-  const activities = clone([...current.activities])
+  // Existing records are frozen and only ever replaced, never edited, so the
+  // working list shares them with `current` instead of cloning the library.
+  const activities = [...current.activities]
   const added: ParsedActivity[] = []
   const updated: ParsedActivity[] = []
   const removed: ParsedActivity[] = []
@@ -548,9 +568,11 @@ export function applyLibraryCommand(
     operationId: command.operationId,
     fromRevision: current.revision,
     revision,
-    added: clone(added),
-    updated: clone(updated),
-    removed: clone(removed),
+    // These are the snapshot's own frozen records (or, for removals, records
+    // that just left it); sharing them keeps a large import to one copy.
+    added: added.map(freezeRecord),
+    updated: updated.map(freezeRecord),
+    removed: removed.map(freezeRecord),
     duplicates: clone(duplicates),
     domains,
   }
@@ -746,7 +768,8 @@ export function createIndexedDbActivityLibraryRepository(): IndexedDbActivityLib
   async function commit(
     command: LibraryCommand,
     expectedRevision: number,
-    options: ActivityLibraryCommitOptions = {}
+    options: ActivityLibraryCommitOptions = {},
+    base?: LibrarySnapshot
   ): Promise<LibraryCommit> {
     const db = await openStorageDatabase()
     if (!db) {
@@ -756,11 +779,12 @@ export function createIndexedDbActivityLibraryRepository(): IndexedDbActivityLib
       )
     }
 
+    let transaction: IDBTransaction | null = null
     try {
       const hasOutbox =
         typeof options.outbox === "function" ||
         (options.outbox?.length ?? 0) > 0
-      const transaction = db.transaction(
+      transaction = db.transaction(
         hasOutbox
           ? ["activities", "activity-summaries", "library-meta", "sync-outbox"]
           : ["activities", "activity-summaries", "library-meta"],
@@ -772,9 +796,19 @@ export function createIndexedDbActivityLibraryRepository(): IndexedDbActivityLib
       const outboxStore = hasOutbox
         ? transaction.objectStore("sync-outbox")
         : null
+      // The stored revision is checked inside this write transaction, so a
+      // base at that revision is exactly what the stores hold: every commit
+      // from any tab moves the revision. Reading the whole library back here
+      // made every import, delete and sync page cost a full copy of it.
+      // Without a matching base the stores are read.
+      const useBase = base !== undefined && base.revision === expectedRevision
       const [activities, summaries, rawMeta] = await Promise.all([
-        requestResult<StoredActivity[]>(activityStore.getAll()),
-        requestResult<ActivitySummary[]>(summaryStore.getAll()),
+        useBase
+          ? null
+          : requestResult<StoredActivity[]>(activityStore.getAll()),
+        useBase
+          ? null
+          : requestResult<ActivitySummary[]>(summaryStore.getAll()),
         requestResult<StoredLibraryMeta | undefined>(
           metaStore.get(LIBRARY_META_KEY)
         ),
@@ -788,11 +822,18 @@ export function createIndexedDbActivityLibraryRepository(): IndexedDbActivityLib
         )
       }
 
-      const current = immutableSnapshot(
-        meta.revision,
-        meta.coverageRevision,
-        overlayActivitySummaries(activities, summaries)
-      )
+      const current: LibrarySnapshot =
+        activities && summaries
+          ? immutableSnapshot(
+              meta.revision,
+              meta.coverageRevision,
+              overlayActivitySummaries(activities, summaries)
+            )
+          : {
+              revision: meta.revision,
+              coverageRevision: meta.coverageRevision,
+              activities: base!.activities,
+            }
       const result = applyLibraryCommand(current, command)
       for (const activity of result.change.added) {
         activityStore.put(activity)
@@ -837,6 +878,14 @@ export function createIndexedDbActivityLibraryRepository(): IndexedDbActivityLib
       await transactionResult(transaction)
       return result
     } catch (error) {
+      // The puts above are already queued. Without an explicit abort a
+      // failure after them (an outbox factory that throws, for example)
+      // would still let the transaction commit the activities on its own.
+      try {
+        transaction?.abort()
+      } catch {
+        // Already finished or aborted.
+      }
       if (isActivityLibraryConflictError(error)) throw error
       throw toActivityStorageError(error, "saving the activity library")
     }
@@ -999,7 +1048,8 @@ export function createMemoryActivityLibraryRepository(
   activities: ParsedActivity[] = [],
   revision = 0
 ): MemoryActivityLibraryRepository {
-  let state = immutableSnapshot(revision, revision, activities)
+  // Seed records belong to the caller, so detach them before freezing.
+  let state = immutableSnapshot(revision, revision, clone(activities))
   let failure: unknown = null
   const outbox = new Map<string, SyncOutboxItem>()
 

@@ -9,6 +9,8 @@ export const MAX_FOG_DIAGNOSTIC_EXAMPLES = 8
  */
 const INFO_CODES = new Set([
   "coalesced_duplicate_point",
+  // A lone or stationary fix has no segment to buffer; see sanitizeFogInput.
+  "dropped_single_point",
   "split_antimeridian",
   "simplified_path",
 ])

@@ -7,10 +7,7 @@ import type {
   ParsedActivity,
 } from "~shared/activities"
 import { ACTIVITY_SIMPLIFY_TOLERANCE } from "~/constants/fog"
-import {
-  haversineMeters,
-  shortestLongitudeDeltaDegrees,
-} from "~/lib/geo"
+import { haversineMeters, shortestLongitudeDeltaDegrees } from "~/lib/geo"
 
 /**
  * These are safety limits for the geometry engine, not product import limits.
@@ -34,6 +31,7 @@ export type FogInputWarningCode =
   | "split_teleport"
   | "split_antimeridian"
   | "dropped_path"
+  | "dropped_single_point"
   | "simplified_path"
   | "point_budget_exceeded"
 
@@ -540,9 +538,14 @@ export function sanitizeFogInput(
     const flush = () => {
       if (current.length < 2) {
         if (current.length === 1) {
+          // A lone fix, or a stationary run coalesced to one point, has no
+          // segment to buffer. It is reported under its own informational
+          // code rather than `dropped_path`: counting it as reduced coverage
+          // made every snapshot of an ordinary library partial, so the fog
+          // was never cached and was rebuilt from scratch on each launch.
           addWarning(warningCollector, {
-            code: "dropped_path",
-            message: "A path with fewer than two usable points was dropped.",
+            code: "dropped_single_point",
+            message: "A path with a single usable point was not buffered.",
             pathIndex,
           })
         }

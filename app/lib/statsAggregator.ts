@@ -1,5 +1,4 @@
 import type { ParsedActivity } from "~/types/activities"
-import { computeUniqueDistancesInWorker } from "~/lib/uniqueDistanceWorkerClient"
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -467,15 +466,4 @@ export function computeUniqueDistance(activities: ParsedActivity[]): number {
     (total, activity) => total + activity.stats.uniqueDistanceKm,
     0
   )
-}
-
-/** Compute unique distances off-thread and write them onto each activity in place. */
-export async function populateUniqueDistances(
-  activities: ParsedActivity[]
-): Promise<void> {
-  const result = await computeUniqueDistancesInWorker(activities)
-  for (const activity of activities) {
-    activity.stats.uniqueDistanceKm =
-      result.get(activity.id) ?? activity.stats.distanceKm
-  }
 }

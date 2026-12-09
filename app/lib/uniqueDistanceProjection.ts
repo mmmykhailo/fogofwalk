@@ -1,6 +1,8 @@
 import type { ParsedActivity } from "~/types/activities"
 import type { LibrarySnapshot } from "~/lib/activities/libraryEvents"
 import {
+  currentUniqueDistances,
+  loadUniqueDistanceState,
   saveUniqueDistances,
   type SaveUniqueDistancesOptions,
   type UniqueDistanceSaveResult,
@@ -37,6 +39,17 @@ export interface UniqueDistanceProjectionDependencies {
     activities: ParsedActivity[],
     options: SaveUniqueDistancesOptions
   ) => Promise<UniqueDistanceSaveResult>
+  /**
+   * The stored values, by activity id, when they already cover this exact
+   * library coverage; otherwise null. With them the projection is skipped:
+   * recomputing and rewriting every stored activity on each app start is a
+   * large, pointless allocation burst. They are returned, not just confirmed,
+   * because the snapshot may predate them (another tab stored them).
+   */
+  loadCurrent?: (
+    activities: ParsedActivity[],
+    coverageRevision: number
+  ) => Promise<Map<string, number> | null>
 }
 
 type StatusListener = (status: UniqueDistanceProjectionStatus) => void
@@ -106,8 +119,25 @@ export function createUniqueDistanceProjection(
     dependencies.save ??
     ((activities: ParsedActivity[], options: SaveUniqueDistancesOptions) =>
       saveUniqueDistances(activities, options))
+  const loadCurrent =
+    dependencies.loadCurrent ??
+    (dependencies.compute || dependencies.save
+      ? async () => null
+      : async (activities: ParsedActivity[], coverageRevision: number) =>
+          currentUniqueDistances(
+            activities,
+            await loadUniqueDistanceState(),
+            coverageRevision
+          ))
   const listeners = new Set<StatusListener>()
+  // The value last stored for a record, keyed by its `stats` object. The
+  // library snapshot is not rewritten when this projection saves, so a record
+  // that no commit has replaced still shows the value it was loaded with. A
+  // commit that stores a record gives it a new `stats` object, and then the
+  // record's own value is what storage holds.
+  const stored = new WeakMap<object, number>()
   let pending: LibrarySnapshot | null = null
+  let pendingSource: readonly ParsedActivity[] = []
   let running: Promise<void> | null = null
   let status: UniqueDistanceProjectionStatus = {
     state: "idle",
@@ -152,7 +182,9 @@ export function createUniqueDistanceProjection(
   async function drain(): Promise<void> {
     while (pending) {
       const snapshot = pending
+      const source = pendingSource
       pending = null
+      pendingSource = []
       status = {
         ...status,
         state: "running",
@@ -162,6 +194,41 @@ export function createUniqueDistanceProjection(
       emitStatus()
 
       try {
+        const current = await loadCurrent(
+          snapshot.activities as ParsedActivity[],
+          snapshot.coverageRevision
+        ).catch(() => null)
+        if (current) {
+          // Publish what storage holds, not what this snapshot was loaded
+          // with: the two differ when another tab stored the values.
+          const activities = snapshot.activities.map((activity, index) => {
+            const value = current.get(activity.id)
+            if (value === undefined) return activity
+            const stats = source[index]?.stats
+            if (stats) stored.set(stats, value)
+            return value === activity.stats.uniqueDistanceKm
+              ? activity
+              : {
+                  ...activity,
+                  stats: { ...activity.stats, uniqueDistanceKm: value },
+                }
+          })
+          status = {
+            ...status,
+            completedCoverageRevision: snapshot.coverageRevision,
+            error: null,
+          }
+          try {
+            events.onComplete?.({
+              coverageRevision: snapshot.coverageRevision,
+              activities,
+            })
+          } catch {
+            // A render projection consumer cannot invalidate durable values.
+          }
+          continue
+        }
+
         const startedAt = performanceNow()
         const distances = await compute(cloneActivities(snapshot.activities))
         const finishedAt = performanceNow()
@@ -186,13 +253,33 @@ export function createUniqueDistanceProjection(
               distances.get(activity.id) ?? activity.stats.distanceKm,
           },
         }))
+        // Persist only records whose value moved. The marker still covers
+        // every activity, so an unchanged library writes no geometry at all.
+        const storedValue = (index: number): number | undefined => {
+          const stats = source[index]?.stats
+          return stats && stored.has(stats)
+            ? stored.get(stats)
+            : snapshot.activities[index]!.stats.uniqueDistanceKm
+        }
+        const changedActivityIds = projected
+          .filter(
+            (activity, index) =>
+              activity.stats.uniqueDistanceKm !== storedValue(index)
+          )
+          .map((activity) => activity.id)
         const result = await save(projected, {
           coverageRevision: snapshot.coverageRevision,
+          revision: snapshot.revision,
+          changedActivityIds,
         })
         if (result.status === "stale") continue
         if (result.status !== "saved") {
           fail(snapshot.coverageRevision, errorFromSaveResult(result))
           continue
+        }
+        for (const [index, activity] of projected.entries()) {
+          const stats = source[index]?.stats
+          if (stats) stored.set(stats, activity.stats.uniqueDistanceKm)
         }
         status = {
           ...status,
@@ -252,6 +339,7 @@ export function createUniqueDistanceProjection(
     )
       return
     pending = cloneSnapshot(snapshot)
+    pendingSource = snapshot.activities
     status = {
       ...status,
       queuedCoverageRevision: snapshot.coverageRevision,

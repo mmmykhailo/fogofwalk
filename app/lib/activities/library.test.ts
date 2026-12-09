@@ -154,3 +154,211 @@ describe("activity library metadata broadcasts", () => {
     library.close()
   })
 })
+
+describe("activity library conflicts", () => {
+  test("tells listeners what another tab committed before reporting its own change", async () => {
+    // Two tabs over one store with no broadcast channel, so tab B learns
+    // about A's commits only when its own commit conflicts.
+    const repository = createMemoryActivityLibraryRepository([
+      activity("first"),
+    ])
+    const tabA = createActivityLibrary(repository)
+    const tabB = createActivityLibrary(repository)
+    await tabA.initialize()
+    await tabB.initialize()
+    const seen: { added: string[]; total: number }[] = []
+    tabB.subscribe((snapshot, change) =>
+      seen.push({
+        added: change.added.map(({ id }) => id),
+        total: snapshot.activities.length,
+      })
+    )
+
+    await tabA.dispatch({
+      type: "import",
+      operationId: "sync-page",
+      activities: [activity("synced-1"), activity("synced-2")],
+    })
+    await tabB.dispatch({
+      type: "import",
+      operationId: "user-import",
+      activities: [activity("imported")],
+    })
+
+    // Every activity that entered the snapshot was announced as added, so a
+    // consumer that follows changes (the fog) covers all of them.
+    expect(seen).toEqual([
+      { added: ["synced-1", "synced-2"], total: 3 },
+      { added: ["imported"], total: 4 },
+    ])
+  })
+
+  test("does not report its own imports as updated when storage hands them back with defaults", async () => {
+    // Storage fills in defaults a freshly imported record does not carry
+    // (`isPublic: false`), and holds a newer derived unique distance.
+    const base = createMemoryActivityLibraryRepository([])
+    const repository = {
+      ...base,
+      load: async () => {
+        const stored = await base.load()
+        return {
+          ...stored,
+          activities: stored.activities.map((record) => ({
+            ...record,
+            isPublic: record.isPublic ?? false,
+            stats: { ...record.stats, uniqueDistanceKm: 0.4 },
+          })),
+        }
+      },
+    }
+    const tabA = createActivityLibrary(repository)
+    const tabB = createActivityLibrary(base)
+    await tabA.initialize()
+    const { isPublic: _isPublic, ...imported } = {
+      ...activity("mine"),
+      isPublic: undefined,
+    }
+    await tabA.dispatch({
+      type: "import",
+      operationId: "mine",
+      activities: [imported],
+    })
+    const updates: string[][] = []
+    tabA.subscribe((_, change) =>
+      updates.push(change.updated.map(({ id }) => id))
+    )
+
+    await tabB.initialize()
+    await tabB.dispatch({
+      type: "import",
+      operationId: "theirs",
+      activities: [activity("theirs")],
+    })
+    await tabA.dispatch({
+      type: "import",
+      operationId: "another",
+      activities: [activity("another")],
+    })
+
+    // An update would make the fog rebuild from scratch instead of appending.
+    expect(updates).toEqual([[], []])
+  })
+
+  test("reports a record whose stats another tab replaced as updated", async () => {
+    // Another tab merged a downloaded copy into an existing record: same
+    // geometry and hash, different stats.
+    const base = createMemoryActivityLibraryRepository([activity("one")])
+    const tabA = createActivityLibrary(base)
+    const tabB = createActivityLibrary(base)
+    await tabA.initialize()
+    await tabB.initialize()
+    const updates: string[][] = []
+    tabA.subscribe((_, change) =>
+      updates.push(change.updated.map(({ id }) => id))
+    )
+    const merged = activity("one")
+    merged.stats = { ...merged.stats, elevationGainM: 120 }
+
+    await tabB.dispatch({
+      type: "applyRemote",
+      operationId: "merge",
+      changes: [{ type: "upsert", activity: merged }],
+    })
+    await tabA.refresh()
+
+    expect(updates).toEqual([["one"]])
+    expect(tabA.getSnapshot().activities[0]?.stats.elevationGainM).toBe(120)
+  })
+
+  test("reports a record whose timestamps another tab replaced as updated", async () => {
+    // Timestamps are not part of the content hash: the same route stored
+    // again with timing data keeps its hash.
+    const base = createMemoryActivityLibraryRepository([activity("one")])
+    const tabA = createActivityLibrary(base)
+    const tabB = createActivityLibrary(base)
+    await tabA.initialize()
+    await tabB.initialize()
+    const updates: string[][] = []
+    tabA.subscribe((_, change) =>
+      updates.push(change.updated.map(({ id }) => id))
+    )
+    const timed = activity("one")
+    timed.pointTimestamps = [1_000, 2_000]
+
+    await tabB.dispatch({
+      type: "applyRemote",
+      operationId: "timed",
+      changes: [{ type: "upsert", activity: timed }],
+    })
+    await tabA.refresh()
+
+    expect(updates).toEqual([["one"]])
+    expect(tabA.getSnapshot().activities[0]?.pointTimestamps).toEqual([
+      1_000, 2_000,
+    ])
+  })
+
+  test("freezes stats so a shared record cannot be edited in place", async () => {
+    const library = createActivityLibrary(
+      createMemoryActivityLibraryRepository([activity("first")])
+    )
+    const [record] = (await library.initialize()).activities
+
+    expect(Object.isFrozen(record!.stats)).toBe(true)
+  })
+})
+
+describe("activity library snapshot sharing", () => {
+  test("hands out one frozen copy of the geometry instead of cloning it", async () => {
+    const library = createActivityLibrary(
+      createMemoryActivityLibraryRepository([activity("one")])
+    )
+    const initial = await library.initialize()
+    const again = library.getSnapshot()
+
+    // Each of these used to be a deep clone of the whole library.
+    expect(again.activities[0]).toBe(initial.activities[0]!)
+    expect(Object.isFrozen(initial.activities)).toBe(true)
+    expect(Object.isFrozen(initial.activities[0])).toBe(true)
+
+    const heard: ParsedActivity[] = []
+    library.subscribe((snapshot) => heard.push(...snapshot.activities))
+    const commit = await library.dispatch({
+      type: "import",
+      operationId: "share-import",
+      activities: [activity("two")],
+    })
+
+    const stored = library.getSnapshot().activities
+    expect(stored).toHaveLength(2)
+    // The untouched record survives the commit by identity, and the listener,
+    // the returned commit, and the stored snapshot all see the same records.
+    expect(stored[0]).toBe(initial.activities[0]!)
+    expect(heard).toEqual([...stored])
+    expect(heard[1]).toBe(stored[1]!)
+    expect(commit.snapshot.activities[1]).toBe(stored[1]!)
+    expect(commit.change.added[0]).toBe(stored[1]!)
+  })
+
+  test("does not let a caller mutate committed input after the fact", async () => {
+    const seed = activity("one")
+    const incoming = activity("two")
+    const library = createActivityLibrary(
+      createMemoryActivityLibraryRepository([seed])
+    )
+    await library.initialize()
+    await library.dispatch({
+      type: "import",
+      operationId: "detach-import",
+      activities: [incoming],
+    })
+
+    seed.name = "mutated seed"
+    incoming.name = "mutated import"
+    incoming.coordinates.push([0, 0])
+
+    const names = library.getSnapshot().activities.map(({ name }) => name)
+    expect(names).toEqual(["one.gpx", "two.gpx"])
+    expect(library.getSnapshot().activities[1]?.coordinates).toHaveLength(2)
+  })
+})

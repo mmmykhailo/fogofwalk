@@ -793,14 +793,17 @@ export const fogCoordinator = createFogCoordinator(
   }
 )
 
-function cloneActivities(
+/**
+ * Project the canonical activities into render order.
+ *
+ * Only the list is copied. The records are the library's frozen ones, so the
+ * map projection never holds a second copy of the geometry; every edit below
+ * replaces a record with a spread copy instead of mutating it.
+ */
+function projectActivities(
   activities: readonly ParsedActivity[]
 ): ParsedActivity[] {
-  const copy =
-    typeof structuredClone === "function"
-      ? structuredClone([...activities])
-      : JSON.parse(JSON.stringify(activities))
-  return sortActivities(copy as ParsedActivity[])
+  return sortActivities([...activities])
 }
 
 function workerPointCount(activities: readonly FogWorkerActivity[]): number {
@@ -881,6 +884,28 @@ function mergeMetadataSnapshot(
   })
 }
 
+/**
+ * Keep the unique distances already shown when the library hands out a new
+ * snapshot.
+ *
+ * Saving a projected value does not rewrite the library's records, and commits
+ * reuse those records, so a snapshot still carries the values each activity
+ * was loaded with. Projecting it as is would put every number back to its
+ * start-of-session value until the next projection finishes. A record the
+ * commit itself stored is the exception: its own value is the current one.
+ */
+export function carryUniqueDistances(
+  nextActivities: readonly ParsedActivity[],
+  shownActivities: readonly ParsedActivity[],
+  storedByCommit: readonly ParsedActivity[] = []
+): ParsedActivity[] {
+  const stored = new Set(storedByCommit.map((activity) => activity.id))
+  return mergeUniqueDistanceStats(
+    nextActivities,
+    shownActivities.filter((activity) => !stored.has(activity.id))
+  )
+}
+
 /** Merge only derived unique-distance values into the latest activity projection. */
 export function mergeUniqueDistanceStats(
   currentActivities: readonly ParsedActivity[],
@@ -920,7 +945,11 @@ function applyLibrarySnapshot(
     change?.domains.geometry ||
     change?.domains.membership
   ) {
-    mapStore.activities = cloneActivities(snapshot.activities)
+    mapStore.activities = carryUniqueDistances(
+      projectActivities(snapshot.activities),
+      wasFullyHydrated ? mapStore.activities : [],
+      change ? [...change.added, ...change.updated] : []
+    )
     retainDisplayLines(mapStore.activities)
     mapStore.uniqueDistanceProjectionRevision = null
   } else if (change?.domains.metadata) {
@@ -932,10 +961,14 @@ function applyLibrarySnapshot(
     const statsById = new Map(
       snapshot.activities.map((activity) => [activity.id, activity.stats])
     )
-    mapStore.activities = mapStore.activities.map((activity) => {
-      const stats = statsById.get(activity.id)
-      return stats ? { ...activity, stats } : activity
-    })
+    mapStore.activities = carryUniqueDistances(
+      mapStore.activities.map((activity) => {
+        const stats = statsById.get(activity.id)
+        return stats ? { ...activity, stats } : activity
+      }),
+      mapStore.activities,
+      change.updated
+    )
   }
   mapStore.activitySummaries = []
   mapStore.activityHydration = "full"
@@ -1017,7 +1050,7 @@ export async function initializeActivityLibrary(): Promise<ParsedActivity[]> {
   }
   const snapshot = await activityLibrary.initialize()
   applyLibrarySnapshot(snapshot)
-  return cloneActivities(snapshot.activities)
+  return mapStore.activities
 }
 
 /** Apply a canonical snapshot from another route/service to the render store. */

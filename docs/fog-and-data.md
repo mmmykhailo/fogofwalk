@@ -217,6 +217,65 @@ these properties when touching imports, workers, or map rendering:
   Map layers built from this source (lines and their hit layer) see the
   simplified lines; stats, photo matching, persistence, and the fog engine
   still use full geometry.
+- **One shared library copy.** `ActivityLibrary` snapshots, their listeners,
+  returned commits, and `mapStore.activities` all reference the same frozen
+  activity records; `shareSnapshot()` and `immutableSnapshot()` freeze without
+  copying, and `applyLibraryCommand()` reuses untouched records across
+  commits. Only command input is detached. Do not reintroduce
+  `structuredClone` of a snapshot, a change, or the map projection: on a few
+  hundred routes each copy costs seconds of main-thread time and hundreds of
+  megabytes, and sync used to make one per uploaded activity. Change a record
+  by replacing it with a spread copy, never in place. The record and its
+  `stats` are frozen; geometry arrays are not (freezing millions of points is
+  its own cost), so that part is a convention.
+- **A commit costs its delta, not the library.** `ActivityLibrary.dispatch`
+  passes its snapshot to `repository.commit()` as `base`. The IndexedDB
+  repository checks `library-meta` inside the write transaction and, when the
+  stored revision is the base's, applies the command to the base instead of
+  `getAll()` on the activities store. Every library write from any tab moves
+  that revision, so a matching base is what the stores hold; on a mismatch
+  the commit conflicts and the library reloads as before. Keep it that way:
+  never write the `activities` store outside a revisioned commit. The one
+  exception is `saveUniqueDistances`, which changes only
+  `stats.uniqueDistanceKm` and does not move the revision, so the snapshot in
+  memory can lag storage for that field. The projection therefore compares
+  against the value it last stored for a record (keyed by the record's
+  `stats` object, which a storing commit always replaces), not against the
+  snapshot. For the same reason `applyLibrarySnapshot` carries the values
+  already shown into each new projection (`carryUniqueDistances`), except for
+  records the commit itself stored; otherwise every commit would put the
+  numbers back to their start-of-session values until the next projection
+  finished.
+- **Unique distance is not redone on every start.** The projection asks
+  `currentUniqueDistances()` first and skips compute and save when the
+  stored marker matches the coverage revision and activity ids. The marker
+  carries the values themselves (`distancesKm`), and the skip publishes those,
+  not the snapshot's: a tab whose snapshot was loaded before another tab
+  stored them would otherwise show stale numbers as final, and reading them
+  back from the activities store would load every route. When the projection
+  does run, it passes `changedActivityIds` so `saveUniqueDistances` rewrites
+  only records whose value moved, not every activity with its geometry.
+- **Stationary fixes keep the fog cacheable.** A lone fix, or a run coalesced
+  to one point, has no segment to buffer and is still left out of the fog,
+  but it is reported as the informational `dropped_single_point` instead of
+  the coverage-reduced `dropped_path`. Counting it as reduced coverage made
+  every snapshot of an ordinary library `partial`, never cached, and rebuilt
+  from scratch on each launch. `dropped_path` now means only a malformed
+  (non-array) path. An activity left with no path at all is still rejected
+  as `no_usable_paths`, so the fog stays `partial` for it.
+- **A conflict reload is published as a change.** When a commit finds that
+  another tab moved the revision, the library reloads and first tells its
+  listeners what that tab changed (`changeBetween`), then reports its own
+  delta. Consumers that follow changes, the fog above all, would otherwise
+  miss the other tab's activities while the map shows them, and the fog would
+  be cached as complete.
+  `changeBetween` treats two records with the same `contentHash` as the same
+  geometry and compares only the small fields (metadata, `format`, `laps`,
+  `stats`, and the lengths of `paths` and the timestamp arrays, which the hash
+  does not cover), with the defaults storage fills in (`isPublic: false`) and
+  without `uniqueDistanceKm`; a spurious "updated" record makes the fog
+  rebuild from scratch, and comparing by hash avoids serializing every route
+  twice.
 - `saveUniqueDistances` intentionally stays one atomic transaction: chunking it
   would break its coverage-revision check.
 
