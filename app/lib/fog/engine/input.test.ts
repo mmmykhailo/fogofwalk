@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import type { CanonicalActivity, ParsedActivity } from "~shared/activities"
+import { fogDiagnosticSeverity } from "../diagnostics"
 import {
   FOG_INPUT_DEFAULTS,
   sanitizeFogInput,
@@ -102,7 +103,7 @@ describe("fog input sanitizer", () => {
     expect(result.warnings).toEqual([])
   })
 
-  test("drops invalid points by splitting, without connecting the remaining pieces", () => {
+  test("splits at invalid points without connecting the remaining pieces", () => {
     const result = sanitizeFogInput(
       geometry([
         [
@@ -121,10 +122,47 @@ describe("fog input sanitizer", () => {
         [14.02, 50],
       ],
     ])
-    expect(result.warnings.map(({ code }) => code)).toContain(
-      "dropped_invalid_point"
+    expect(result.warnings.map(({ code }) => code)).toEqual([
+      "dropped_invalid_point",
+      "dropped_single_point",
+    ])
+  })
+
+  test("reports a stationary run as informational, not as reduced coverage", () => {
+    const result = sanitizeFogInput(
+      geometry(
+        [
+          [
+            [14, 50],
+            [14.000001, 50],
+            [14, 50.000001],
+          ],
+          [
+            [14.01, 50],
+            [14.02, 50],
+          ],
+        ],
+        [
+          [1_000, 2_000, 3_000],
+          [4_000, 5_000],
+        ]
+      )
     )
-    expect(result.warnings.map(({ code }) => code)).toContain("dropped_path")
+
+    expect(result.rejected).toBe(false)
+    expect(result.paths).toEqual([
+      [
+        [14.01, 50],
+        [14.02, 50],
+      ],
+    ])
+    expect(result.pathTimestamps).toEqual([[4_000, 5_000]])
+    // `dropped_path` is a coverage-reduced code: using it here would make
+    // every snapshot partial and never cacheable.
+    expect(result.warningCounts.dropped_path).toBeUndefined()
+    expect(result.warningCounts.dropped_single_point).toBe(1)
+    expect(fogDiagnosticSeverity("dropped_single_point")).toBe("info")
+    expect(fogDiagnosticSeverity("dropped_path")).toBe("coverage_reduced")
   })
 
   test("coalesces exact and near duplicates while retaining the first timestamp", () => {

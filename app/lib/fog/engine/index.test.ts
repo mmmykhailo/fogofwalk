@@ -229,6 +229,75 @@ describe("FogEngine", () => {
     expect(result.snapshot.diagnostics.warnings.length).toBeLessThanOrEqual(8)
   })
 
+  test("stays complete, and so cacheable, when a route contains a stationary run", async () => {
+    const result = await createFogEngine().process(
+      request({
+        activities: [
+          {
+            id: "paused",
+            name: "paused",
+            coordinates: [
+              [14, 50],
+              [14.01, 50],
+              [14.02, 50],
+              [14.02, 50],
+            ],
+            paths: [
+              [
+                [14, 50],
+                [14.01, 50],
+              ],
+              // A pause recorded as its own path collapses to one point.
+              [
+                [14.02, 50],
+                [14.02, 50],
+              ],
+            ],
+          },
+        ],
+      })
+    )
+
+    expect(result.status).toBe("complete")
+    if (result.status !== "complete") return
+    expect(result.snapshot.completeness).toBe("complete")
+    expect(result.snapshot.diagnostics).toMatchObject({
+      degraded: false,
+      infoCounts: {
+        coalesced_duplicate_point: 1,
+        dropped_single_point: 1,
+      },
+      coverageReducedCounts: {},
+      coverageReducedActivityCount: 0,
+      rejectedActivityCount: 0,
+    })
+  })
+
+  test("reports reduced coverage when an activity is a single trackpoint", async () => {
+    // One fix leaves no path to buffer. The fix itself is informational, but
+    // an activity with no output at all must still mark the fog partial.
+    const result = await createFogEngine().process(
+      request({
+        activities: [
+          {
+            id: "single",
+            name: "single",
+            coordinates: [[14, 50]],
+            paths: [[[14, 50]]],
+          },
+        ],
+      })
+    )
+
+    expect(result.status).toBe("partial")
+    if (result.status !== "partial") return
+    expect(result.snapshot.completeness).toBe("partial")
+    expect(result.snapshot.diagnostics).toMatchObject({
+      infoCounts: { dropped_single_point: 1 },
+      rejectedActivityCount: 1,
+    })
+  })
+
   test("keeps a valid subset when input normalization reduces coverage", async () => {
     const result = await createFogEngine().process(
       request({
